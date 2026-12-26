@@ -21,9 +21,10 @@ import argparse
 import atexit
 import difflib
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
+import io
 import json
 import os
 import queue
@@ -326,6 +327,7 @@ RESULT_TTL = 3600.0
 MANAGE_POLL_COOLDOWN_SEC = 120.0
 PROGRESS_INTERVAL_SEC = 25.0
 MAX_DIFF_BYTES_PER_TASK = 512 * 1024
+GIT_BLOB_BATCH_SIZE = 32  # 每批最多读取 32 × 512 KiB 的 Git 文件内容
 ANTI_RECURSION_ENV = "DSH_SUBAGENT_ACTIVE"
 
 
@@ -410,19 +412,19 @@ def _clip_text(text: str, max_len: int) -> str:
 
 
 def _extract_text_preview(content: Any, max_len: int) -> str:
-    if isinstance(content, str):
-        return _clip_text(" ".join(content.split()), max_len)
     if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
-            ):
-                parts.append(block["text"])
-        return _clip_text(" ".join("".join(parts).split()), max_len)
-    return ""
+        content = "".join(
+            block["text"] for block in content
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+    if not isinstance(content, str):
+        return ""
+    # 若折叠空白后的前缀已超预算，后续文本不会改变预览或省略号。
+    if max_len > 0 and len(content) > 2 * max_len:
+        prefix = " ".join(content[:2 * max_len].split())
+        if len(prefix) > max_len:
+            return _clip_text(prefix, max_len)
+    return _clip_text(" ".join(content.split()), max_len)
 
 
 def _summarize_tool_args(tool_name: str, raw_args: Any, max_len: int = 200) -> str:
@@ -551,7 +553,9 @@ def _read_task_trace(
     budget = MAX_TRACE_MAX_CHARS if max_chars <= 0 else min(int(max_chars), MAX_TRACE_MAX_CHARS)
 
     total_events = 0
-    matched: list[dict[str, Any]] = []
+    matched_events = 0
+    # 仍需扫描到文件末尾以精确计数，只保留 tail 的末尾或 outline 的开头。
+    candidates: deque[dict[str, Any]] = deque(maxlen=effective_limit)
     with log_path.open("r", encoding="utf-8", errors="replace") as fp:
         for line in fp:
             stripped = line.strip()
@@ -566,10 +570,10 @@ def _read_task_trace(
             total_events += 1
             ev = _extract_trace_event(frame, mode)
             if ev is not None:
-                matched.append(ev)
+                matched_events += 1
+                if mode == "tail" or len(candidates) < effective_limit:
+                    candidates.append(ev)
 
-    matched_events = len(matched)
-    candidates = matched[-effective_limit:] if mode == "tail" else matched[:effective_limit]
     selected: list[dict[str, Any]] = []
     used_chars = 0
     iterable = reversed(candidates) if mode == "tail" else candidates
@@ -901,7 +905,7 @@ def _git_head_rev(root: Path) -> str | None:
         return None
 
 
-def _git_show_blob(root: Path, rev: str, rel_path: str) -> bytes | None:
+def _git_show_blob(root: Path, rev: str, rel_path: str) -> tuple[bool, bytes | None]:
     try:
         data = subprocess.check_output(
             ["git", "show", f"{rev}:{rel_path}"],
@@ -911,10 +915,82 @@ def _git_show_blob(root: Path, rev: str, rel_path: str) -> bytes | None:
             timeout=5,
         )
         if len(data) > MAX_DIFF_BYTES_PER_TASK or b"\0" in data:
-            return None
-        return data
+            return True, None
+        return True, data
     except (OSError, subprocess.SubprocessError):
-        return b""
+        try:
+            subprocess.check_output(
+                ["git", "cat-file", "-e", f"{rev}:{rel_path}"],
+                cwd=root, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+            return True, b""
+        except (OSError, subprocess.SubprocessError):
+            return False, b""
+
+
+def _git_batch_blobs(root: Path, rev: str, paths: list[str]) -> dict[str, tuple[bool, bytes | None]]:
+    """按路径返回 (是否存在, 内容)。仅批量读取大小已知且在预算内的 blob。"""
+    specs = [os.fsencode(f"{rev}:{path}") for path in paths]
+    headers = subprocess.check_output(
+        ["git", "cat-file", "--batch-check"],
+        input=b"\n".join(specs) + b"\n", cwd=root, stderr=subprocess.DEVNULL, timeout=5,
+    ).split(b"\n")
+    result: dict[str, tuple[bool, bytes | None]] = {}
+    pending: list[tuple[str, bytes, int]] = []
+    for path, spec, header in zip(paths, specs, headers[:-1], strict=True):
+        if header == spec + b" missing":
+            result[path] = False, b""
+            continue
+        oid, kind, raw_size = header.split()
+        if kind != b"blob":
+            continue  # 目录、子模块等仍用原来的 git show 语义
+        size = int(raw_size)
+        if size > MAX_DIFF_BYTES_PER_TASK:
+            result[path] = True, None
+        elif size == 0:
+            result[path] = True, b""
+        else:
+            pending.append((path, oid, size))
+
+    if pending:
+        raw = subprocess.check_output(
+            ["git", "cat-file", "--batch"],
+            input=b"".join(oid + b"\n" for _, oid, _ in pending),
+            cwd=root, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        stream = io.BytesIO(raw)
+        for path, oid, size in pending:
+            if stream.readline() != b"%s blob %d\n" % (oid, size):
+                raise ValueError("Git blob 批量响应头不匹配")
+            data = stream.read(size)
+            if stream.read(1) != b"\n":
+                raise ValueError("Git blob 批量响应不完整")
+            result[path] = True, None if b"\0" in data else data
+    return result
+
+
+def _workspace_baselines(
+    before: WorkspaceState, paths: list[str],
+) -> Iterator[tuple[str, bool, bytes | None]]:
+    for start in range(0, len(paths), GIT_BLOB_BATCH_SIZE):
+        batch = paths[start:start + GIT_BLOB_BATCH_SIZE]
+        blobs: dict[str, tuple[bool, bytes | None]] = {}
+        if before.head is not None:
+            # 换行符与 cat-file 的行协议冲突，特殊路径和批量查询失败时逐个回退。
+            lookup = [p for p in batch if p not in before.dirty_files and "\n" not in p and "\r" not in p]
+            if len(lookup) > 1:
+                try:
+                    blobs = _git_batch_blobs(before.root, before.head, lookup)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    pass
+        for path in batch:
+            if path in before.dirty_files:
+                yield path, True, before.dirty_files[path][2]
+            elif before.head is None:
+                yield path, False, b""
+            else:
+                exists, data = blobs.get(path) or _git_show_blob(before.root, before.head, path)
+                yield path, exists, data
 
 
 def _read_regular_text_file(
@@ -999,7 +1075,7 @@ def _workspace_delta(
     *,
     exclude_paths: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    candidates: set[str] = set(before.dirty_files.keys()) | set(after.dirty_files.keys())
+    candidates = before.dirty_files.keys() | after.dirty_files.keys()
     if before.head and after.head and before.head != after.head:
         try:
             raw_diff = subprocess.check_output(
@@ -1016,44 +1092,19 @@ def _workspace_delta(
             pass
 
     if exclude_paths:
-        candidates -= set(exclude_paths)
+        candidates.difference_update(exclude_paths)
 
+    # 先排除未变化的本地编辑，避免它们占用批次名额。仅 HEAD 变化的路径仍需保留。
+    paths = sorted(
+        p for p in candidates
+        if p not in before.dirty_files or before.dirty_files[p] != after.dirty_files.get(p)
+    )
     records: list[dict[str, Any]] = []
     local_dirs: dict[Path, bool] = {}
     remaining = 16 * 1024 * 1024
 
-    for path in sorted(candidates):
-        old_meta = before.dirty_files.get(path)
+    for path, existed_before, a in _workspace_baselines(before, paths):
         new_meta = after.dirty_files.get(path)
-        if old_meta is not None and new_meta is not None and old_meta == new_meta:
-            continue
-
-        # 解析变更前内容
-        existed_before: bool
-        if old_meta is not None:
-            existed_before = True
-            a: bytes | None = old_meta[2]
-        elif before.head is not None:
-            blob = _git_show_blob(before.root, before.head, path)
-            if blob == b"":
-                # 检查文件在 before.head 中是否确实存在（可能是空文件）
-                try:
-                    subprocess.check_output(
-                        ["git", "cat-file", "-e", f"{before.head}:{path}"],
-                        cwd=before.root,
-                        stdin=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                    )
-                    existed_before = True
-                except (OSError, subprocess.SubprocessError):
-                    existed_before = False
-            else:
-                existed_before = True
-            a = blob
-        else:
-            existed_before = False
-            a = b""
 
         # 解析变更后内容
         existed_after: bool
@@ -1094,12 +1145,57 @@ def _workspace_delta(
     return records
 
 
+@dataclass(frozen=True, slots=True)
+class FileChangeSnapshot:
+    path: str
+    action: str  # "added" | "modified" | "deleted"
+    added: int
+    removed: int
+    diffs: tuple[str, ...]
+    from_workspace: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChangesSnapshot:
+    task_id: str
+    records: tuple[FileChangeSnapshot, ...]
+    truncated_diff: bool = False
+
+
 @dataclass(frozen=True)
 class TaskChanges:
     task_id: str
     files: tuple[dict[str, Any], ...]
     diffs_by_path: tuple[tuple[str, str], ...]
     truncated_diff: bool = False
+
+    @classmethod
+    def from_snapshot(cls, snapshot: ChangesSnapshot) -> TaskChanges:
+        ordered = sorted(snapshot.records, key=lambda r: r.path)
+        files: list[dict[str, Any]] = []
+        diffs_by_path: list[tuple[str, str]] = []
+        for rec in ordered:
+            combined = "\n".join(rec.diffs)
+            sym_add, sym_mod, sym_rem = _extract_symbols_from_diff(rec.path, combined)
+            summary: dict[str, Any] = {
+                "path": rec.path,
+                "action": rec.action,
+                "added": rec.added,
+                "removed": rec.removed,
+                "symbols_added": sym_add,
+                "symbols_modified": sym_mod,
+                "symbols_removed": sym_rem,
+            }
+            if rec.from_workspace:
+                summary["source"] = "workspace"
+            files.append(summary)
+            diffs_by_path.append((rec.path, combined))
+        return cls(
+            task_id=snapshot.task_id,
+            files=tuple(files),
+            diffs_by_path=tuple(diffs_by_path),
+            truncated_diff=snapshot.truncated_diff,
+        )
 
     def format_changes(
         self,
@@ -1171,6 +1267,47 @@ class TaskChanges:
         return combined
 
 
+class LazyTaskChanges:
+    """线程安全的惰性变更视图：归档时仅持有轻量不可变快照，首次访问时在外部锁下物化并缓存。"""
+
+    def __init__(self, snapshot: ChangesSnapshot) -> None:
+        self._snapshot = snapshot
+        self._lock = threading.Lock()
+        self._materialized: TaskChanges | None = None
+
+    @property
+    def task_id(self) -> str:
+        return self._snapshot.task_id
+
+    @property
+    def snapshot(self) -> ChangesSnapshot:
+        return self._snapshot
+
+    def materialize(self) -> TaskChanges:
+        cached = self._materialized
+        if cached is not None:
+            return cached
+        with self._lock:
+            if self._materialized is None:
+                self._materialized = TaskChanges.from_snapshot(self._snapshot)
+            return self._materialized
+
+    def format_changes(
+        self,
+        *,
+        detail: str = "summary",
+        path_filter: str | None = None,
+        symbol: str | None = None,
+        max_chars: int = 12000,
+    ) -> str:
+        return self.materialize().format_changes(
+            detail=detail,
+            path_filter=path_filter,
+            symbol=symbol,
+            max_chars=max_chars,
+        )
+
+
 @dataclass
 class PendingInterrupt:
     kind: str  # "approval" | "question"
@@ -1199,7 +1336,7 @@ class TaskReport:
     body: str
     log: str
     report_path: str = ""
-    changes: TaskChanges | None = None
+    changes: TaskChanges | LazyTaskChanges | None = None
     log_path: str = ""
 
     def format_report(self, max_final_chars: int = 0) -> str:
@@ -1905,21 +2042,31 @@ class DshSdkWorker:
             self._commit_write_records_locked(records)
         self._pending_writes.clear()
 
-    def write_report_file(self) -> None:
-        with self.cond:
-            if self._report_written:
-                return
-            path = self.report_path
-            status = self.status
-            text = self.last_assistant_text.strip()
-            error = self.error
-            self._report_written = True
+    def _claim_report_write_locked(self) -> tuple[Path, str] | None:
+        if self._report_written:
+            return None
+        path = self.report_path
+        status = self.status
+        text = self.last_assistant_text.strip()
+        error = self.error
+        self._report_written = True
         content = text if status == "completed" else (f"错误: {error or status}" + (f"\n\n{text}" if text else ""))
+        return path, (content or "(empty output)") + "\n"
+
+    @staticmethod
+    def _write_report_content(path: Path, payload: str) -> None:
         try:
             _ensure_log_dir(path.parent)
-            path.write_text((content or "(empty output)") + "\n", encoding="utf-8")
+            path.write_text(payload, encoding="utf-8")
         except OSError:
             pass
+
+    def write_report_file(self, pending: tuple[Path, str] | None = None) -> None:
+        if pending is None:
+            with self.cond:
+                pending = self._claim_report_write_locked()
+        if pending is not None:
+            self._write_report_content(pending[0], pending[1])
 
     def start_turn(self, task_text: str, timeout: float = 30.0) -> None:
         turn_gen = self._turn_generation
@@ -2552,23 +2699,28 @@ class DshSdkWorker:
             "last_event_age_sec": max(0, int(end - self.last_event_at)),
         }
 
-    def _changes_snapshot_locked(self) -> TaskChanges:
-        ordered = sorted(self._file_changes.values(), key=lambda r: r.path)
-        files = tuple(r.to_summary() for r in ordered)
-        for item in files:
-            if item["path"] in self._workspace_paths:
-                item["source"] = "workspace"
-        diffs = tuple((r.path, "\n".join(r.diffs)) for r in ordered)
-        return TaskChanges(
+    def _changes_snapshot_locked(self) -> ChangesSnapshot:
+        records = tuple(
+            FileChangeSnapshot(
+                path=r.path,
+                action=r.action,
+                added=r.added,
+                removed=r.removed,
+                diffs=tuple(r.diffs),
+                from_workspace=r.path in self._workspace_paths,
+            )
+            for r in self._file_changes.values()
+        )
+        return ChangesSnapshot(
             task_id=self.task_id,
-            files=files,
-            diffs_by_path=diffs,
+            records=records,
             truncated_diff=self._diff_truncated,
         )
 
     def changes_snapshot(self) -> TaskChanges:
         with self.cond:
-            return self._changes_snapshot_locked()
+            snap = self._changes_snapshot_locked()
+        return TaskChanges.from_snapshot(snap)
 
     def progress_brief(self) -> tuple[int, str]:
         with self.cond:
@@ -2666,7 +2818,9 @@ class DshSdkWorker:
                 else ""
             )
             rel_stderr = _format_path_for_repo(self.stderr_log_path, self.repo_root)
-            changes = self._changes_snapshot_locked() if include_changes else None
+            changes_snap = self._changes_snapshot_locked() if include_changes else None
+
+        changes = LazyTaskChanges(changes_snap) if changes_snap is not None else None
 
         token_parts: list[str] = []
         if has_tokens:
@@ -3275,15 +3429,29 @@ class DshSubagentManager:
     ) -> str:
         if detail not in {"summary", "diff"}:
             raise ValueError(f"非法 detail={detail!r}，仅支持 'summary' 或 'diff'。")
+        changes: TaskChanges | LazyTaskChanges | None = None
+        snapshot: ChangesSnapshot | None = None
         with self._lock:
             self._prune_results_locked()
-            if task_id in self._workers:
-                changes = self._workers[task_id].changes_snapshot()
-            elif task_id in self._results:
+            if task_id in self._results:
                 report = self._results[task_id][1]
                 changes = report.changes or TaskChanges(task_id=task_id, files=(), diffs_by_path=())
+            elif task_id in self._workers:
+                worker = self._workers[task_id]
+                with worker.cond:
+                    if worker.task_id == task_id:
+                        snapshot = worker._changes_snapshot_locked()
+                if snapshot is None:
+                    if task_id in self._results:
+                        report = self._results[task_id][1]
+                        changes = report.changes or TaskChanges(task_id=task_id, files=(), diffs_by_path=())
+                    else:
+                        raise self._missing_task_error(task_id)
             else:
                 raise self._missing_task_error(task_id)
+        if snapshot is not None:
+            changes = TaskChanges.from_snapshot(snapshot)
+        assert changes is not None
         return changes.format_changes(
             detail=detail,
             path_filter=path,
@@ -3358,6 +3526,7 @@ class DshSubagentManager:
         return [w.telemetry_dict() for w in workers]
 
     def cancel_task(self, task_id: str) -> TaskReport:
+        pending_report: tuple[Path, str] | None = None
         with self._lock:
             worker = self._workers.get(task_id)
             if worker is None:
@@ -3374,11 +3543,13 @@ class DshSubagentManager:
                 worker.inflight_tools.clear()
                 worker.error = "已取消执行"
                 worker.finished_at = time.monotonic()
+                pending_report = worker._claim_report_write_locked()
                 worker.cond.notify_all()
-            worker.write_report_file()
             self._archive_locked(worker)
             self._state_cond.notify_all()
             report = self._results[task_id][1]
+        if pending_report is not None:
+            worker.write_report_file(pending_report)
         if worker.is_companion:
             worker.cancel_turn()
         worker.close()

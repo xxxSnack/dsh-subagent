@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -773,6 +774,65 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(changes[0]["added"], 1)
             self.assertEqual(changes[0]["removed"], 0)
             self.assertIn("+" + mode, changes[0]["diff"])
+
+    def test_workspace_delta_batches_git_reads_and_preserves_fallback(self) -> None:
+        root = self.tmp_path / "repo"
+        root.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        original = {
+            "empty.txt": b"",
+            "a space 中文.txt": b"old\nline\n",
+            "binary.bin": b"a\0b",
+            "large.txt": b"x" * (mcp_server.MAX_DIFF_BYTES_PER_TASK + 1),
+            "last.txt": b"no final newline",
+            "excluded.txt": b"old",
+        }
+        for name, data in original.items():
+            (root / name).write_bytes(data)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "add", "."], cwd=root, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+            cwd=root, check=True,
+        )
+        # 排序后这些未变化的文件夹在变更路径之间，不应把一次批量读取拆成多次。
+        for i in range(mcp_server.GIT_BLOB_BATCH_SIZE):
+            (root / f"dirty{i}.txt").write_bytes(b"existing")
+        before = mcp_server._workspace_state(root)
+        for name in original:
+            (root / name).write_bytes(b"new\n")
+        (root / "new empty.txt").write_bytes(b"")
+        after = mcp_server._workspace_state(root)
+        excluded = {"excluded.txt"}
+        with patch.object(subprocess, "check_output", wraps=subprocess.check_output) as git:
+            changes = mcp_server._workspace_delta(before, after, exclude_paths=excluded)
+        self.assertEqual([c.args[0][2] for c in git.call_args_list], ["--batch-check", "--batch"])
+        self.assertNotIn(b"excluded.txt", git.call_args_list[0].kwargs["input"])
+        by_path = {c["path"]: c for c in changes}
+        self.assertEqual(by_path["empty.txt"]["action"], "modified")
+        self.assertEqual(by_path["new empty.txt"]["action"], "added")
+        self.assertEqual(by_path["a space 中文.txt"]["removed"], 2)
+        self.assertNotIn("diff", by_path["binary.bin"])
+        self.assertNotIn("diff", by_path["large.txt"])
+        with patch.object(mcp_server, "_git_batch_blobs", side_effect=OSError("unavailable")):
+            self.assertEqual(mcp_server._workspace_delta(before, after, exclude_paths=excluded), changes)
+
+    def test_workspace_baselines_batch_boundaries_and_special_paths(self) -> None:
+        root = self.tmp_path
+        before = mcp_server.WorkspaceState(root, "abc", {"dirty": (0, 3, b"old")})
+        paths = [f"new{i}" for i in range(mcp_server.GIT_BLOB_BATCH_SIZE + 2)]
+        paths.extend(["dirty", "line\nbreak"])
+        with (
+            patch.object(
+                mcp_server, "_git_batch_blobs", side_effect=lambda _, rev, ps: dict.fromkeys(ps, (False, b""))
+            ) as batch,
+            patch.object(mcp_server, "_git_show_blob", return_value=(True, b"special")) as single,
+        ):
+            items = list(mcp_server._workspace_baselines(before, paths))
+        self.assertEqual(batch.call_count, 2)
+        single.assert_called_once_with(root, "abc", "line\nbreak")
+        self.assertEqual(items[:-2], [(p, False, b"") for p in paths[:-2]])
+        self.assertEqual(items[-2:], [("dirty", True, b"old"), ("line\nbreak", True, b"special")])
 
     def test_agent_modes_and_session_binding(self) -> None:
         client = self._new_client()
@@ -1695,6 +1755,26 @@ class McpServerTests(unittest.TestCase):
         finally:
             self.assertEqual(client.close(), 0)
 
+    def test_trace_preserves_counts_order_and_whitespace(self) -> None:
+        log = self.tmp_path / "trace.jsonl"
+        with log.open("w", encoding="utf-8") as stream:
+            for step in range(500):
+                event = {"type": "step/start", "data": {"step": step}}
+                stream.write(json.dumps({"method": "session.event", "params": {"event": event}}) + "\n")
+            stream.write('{}\n[]\n\n{"incomplete":')
+        for mode, expected in (("tail", [498, 499]), ("outline", [0, 1])):
+            trace = mcp_server._read_task_trace("t", log, mode=mode, limit=2)
+            self.assertEqual(trace["total_events"], 501)
+            self.assertEqual(trace["matched_events"], 500)
+            self.assertEqual(trace["remaining"], 498)
+            self.assertEqual([ev["step"] for ev in trace["events"]], expected)
+
+        for text in ("ab\tcd " * 1000, " " * 500 + "a  b", "12345678" + " " * 500 + "x"):
+            blocks = [{"type": "text", "text": text[:3]}, {"type": "text", "text": text[3:]}]
+            expected = mcp_server._clip_text(" ".join(text.split()), 8)
+            self.assertEqual(mcp_server._extract_text_preview(blocks, 8), expected)
+            self.assertEqual(mcp_server._extract_text_preview(text, 8), expected)
+
     def test_manage_trace_tail_outline_budget_and_bypasses_cooldown(self) -> None:
         client = self._new_client(extra_args=["--poll-cooldown", "60"])
         try:
@@ -2206,6 +2286,163 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(any(a.endswith("all_presets.yml") for a in payload["argv"]))
         finally:
             self.assertEqual(client_off.close(), 0)
+
+    def test_archive_changes_is_lazy_and_cached(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT,
+            log_dir=self.log_dir,
+            dsh_bin=str(self.mock_dsh),
+            use_companion=False,
+        )
+        try:
+            with patch.object(
+                mcp_server,
+                "_extract_symbols_from_diff",
+                wraps=mcp_server._extract_symbols_from_diff,
+            ) as extract:
+                tid = manager.start_task(task="RICH_TELEMETRY_AND_PATCH")
+                rep = manager.wait_tasks([tid], timeout_sec=10)[0]
+                self.assertEqual(rep.status, "completed")
+                self.assertEqual(extract.call_count, 0)
+
+                # Archiving must capture only lightweight snapshot references without regex work.
+                with manager._lock:
+                    worker = manager._workers[tid]
+                    manager._archive_locked(worker)
+                worker.close(graceful=True)
+                self.assertEqual(extract.call_count, 0)
+
+                # First dsh_changes(summary) lazily extracts symbols once per file (2 files).
+                summary1_raw = manager.get_changes(tid, detail="summary")
+                summary1 = json.loads(summary1_raw)
+                self.assertEqual(summary1["file_count"], 2)
+                first_calls = extract.call_count
+                self.assertEqual(first_calls, 2)
+
+                # Second dsh_changes(summary) hits cache without re-running regex extraction.
+                summary2_raw = manager.get_changes(tid, detail="summary")
+                self.assertEqual(summary2_raw, summary1_raw)
+                self.assertEqual(extract.call_count, first_calls)
+        finally:
+            manager.shutdown_all()
+
+    def test_get_changes_does_not_hold_manager_lock_or_worker_cond(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT,
+            log_dir=self.log_dir,
+            dsh_bin=str(self.mock_dsh),
+            use_companion=False,
+        )
+        orig_extract = mcp_server._extract_symbols_from_diff
+        try:
+            tid = manager.start_task(task="RICH_TELEMETRY_AND_PATCH")
+            rep = manager.wait_tasks([tid], timeout_sec=10)[0]
+            self.assertEqual(rep.status, "completed")
+            worker = manager.get_worker(tid)
+
+            # Verify both live worker path and archived LazyTaskChanges path run regex outside locks.
+            for label in ("live", "archived"):
+                if label == "archived":
+                    with manager._lock:
+                        manager._archive_locked(worker)
+
+                entered = threading.Event()
+                release = threading.Event()
+                errors: list[BaseException] = []
+                result_box: list[str] = []
+
+                def _blocking_extract(path: str, diff_text: str) -> tuple[list[str], list[str], list[str]]:
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return orig_extract(path, diff_text)
+
+                def _run_get_changes() -> None:
+                    try:
+                        result_box.append(manager.get_changes(tid, detail="summary"))
+                    except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                        errors.append(exc)
+
+                with patch.object(mcp_server, "_extract_symbols_from_diff", side_effect=_blocking_extract):
+                    t = threading.Thread(target=_run_get_changes, daemon=True)
+                    t.start()
+                    try:
+                        self.assertTrue(entered.wait(timeout=5.0), f"{label}: extract was not called")
+                        # Manager._lock and worker.cond must both be immediately acquirable.
+                        self.assertTrue(manager._lock.acquire(blocking=False), f"{label}: Manager._lock was held")
+                        manager._lock.release()
+                        self.assertTrue(worker.cond.acquire(blocking=False), f"{label}: worker.cond was held")
+                        worker.cond.release()
+                        self.assertFalse(manager.write_lock_status()["locked"])
+                        _ = manager.list_tasks()
+                    finally:
+                        release.set()
+                        t.join(timeout=5.0)
+
+                self.assertFalse(t.is_alive(), f"{label}: get_changes thread hung")
+                self.assertEqual(errors, [])
+                self.assertEqual(json.loads(result_box[0])["file_count"], 2)
+            worker.close(graceful=True)
+        finally:
+            manager.shutdown_all()
+
+    def test_cancel_task_writes_report_outside_manager_lock(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT,
+            log_dir=self.log_dir,
+            dsh_bin=str(self.mock_dsh),
+            use_companion=False,
+        )
+        orig_write_content = mcp_server.DshSdkWorker._write_report_content
+        entered = threading.Event()
+        release = threading.Event()
+        errors: list[BaseException] = []
+        result_box: list[mcp_server.TaskReport] = []
+
+        def _blocking_write(path: Path, payload: str) -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            orig_write_content(path, payload)
+
+        try:
+            tid = manager.start_task(task="SLOW:5.0", mode="read-only")
+            worker = manager.get_worker(tid)
+            expected_report_path = worker.report_path
+
+            def _run_cancel() -> None:
+                try:
+                    result_box.append(manager.cancel_task(tid))
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                    errors.append(exc)
+
+            with patch.object(
+                mcp_server.DshSdkWorker,
+                "_write_report_content",
+                staticmethod(_blocking_write),
+            ):
+                t = threading.Thread(target=_run_cancel, daemon=True)
+                t.start()
+                try:
+                    self.assertTrue(entered.wait(timeout=5.0), "report disk write was not reached")
+                    # Manager._lock must be free while disk I/O is blocked.
+                    self.assertTrue(manager._lock.acquire(blocking=False), "Manager._lock was held during report write")
+                    manager._lock.release()
+                    self.assertFalse(manager.write_lock_status()["locked"])
+                    self.assertEqual(manager.list_tasks(), [])
+                    archived = manager.get_task(tid)
+                    self.assertEqual(archived.status, "cancelled")
+                    self.assertTrue(archived.report_path)
+                finally:
+                    release.set()
+                    t.join(timeout=10.0)
+
+            self.assertFalse(t.is_alive(), "cancel_task thread hung")
+            self.assertEqual(errors, [])
+            self.assertEqual(len(result_box), 1)
+            self.assertEqual(result_box[0].status, "cancelled")
+            self.assertTrue(expected_report_path.is_file())
+            self.assertIn("已取消执行", expected_report_path.read_text(encoding="utf-8"))
+        finally:
+            manager.shutdown_all()
 
 
 if __name__ == "__main__":
