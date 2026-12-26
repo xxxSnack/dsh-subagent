@@ -22,9 +22,13 @@ import atexit
 import difflib
 from collections import deque
 from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import os
+import queue
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -198,9 +202,45 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 PATCH_CORE = _THIS_DIR / "opencode_go_flash_max.yml"
 PATCH_SDK = _THIS_DIR / "sdk_subagent.yml"
+PATCH_ALL_PRESETS = _THIS_DIR / "all_presets.yml"
+COMPANION_PLUGIN = _THIS_DIR / "dsh_companion.mjs"
+
+
+class CompanionUnsupportedError(RuntimeError):
+    """Raised when the dsh backend does not advertise capabilities.multiSession=true."""
 
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+SERVER_INSTRUCTIONS = (
+    "dsh-subagent delegates focused tasks to local DeepSeek Harness (`dsh --profile sdk-preset`) workers.\n"
+    "- agent_mode: default `minimal` (local coding/bugfixes); use `standard` only for external docs/skills/web; "
+    "use `ptc` only for 50+ file batch ops or large log aggregation (do not switch `mode` mid-session on `ptc`). "
+    "Never change `agent_mode` when resuming a `session_id`.\n"
+    "- reasoning_effort: default `low` (routine coding/PTC); use `max` for unfamiliar repos or cross-module tracing, "
+    "then resume the same `session_id` with `low` to implement.\n"
+    "- Concurrency: strict single-writer mutex allows at most 1 active write task; `mode='read-only'` and "
+    "`role='recon'|'verify'` run concurrently alongside a writer.\n"
+    "- Waiting: prefer `dsh_run` for single tasks and blocking `dsh_wait` for spawned tasks (stop when `pending_task_ids` is empty). "
+    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while tasks are running.\n"
+    "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
+    "handle `needs_approval`/`needs_input` pauses via `dsh_approve`/`dsh_answer`; "
+    "use `dsh_manage(action='trace')` for bounded high-signal `.jsonl` trace reads (bypasses cooldown) and "
+    "`dsh_manage(action='compact')` to run `/compact` via `session/query` on an alive idle/completed/failed worker."
+)
+MANAGE_ACTIONS = ("list", "status", "cancel", "cancel_all", "metrics", "trace", "compact")
+TRACE_MODES = ("tail", "outline")
+DEFAULT_TRACE_LIMIT = 20
+MAX_TRACE_LIMIT = 200
+DEFAULT_TRACE_MAX_CHARS = 8000
+MAX_TRACE_MAX_CHARS = 64000
+LONG_RUNNING_TOOLS = frozenset({"dsh_run", "dsh_wait"})
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_SSE_KEEPALIVE_SEC = 15.0
+DEFAULT_SSE_DELAY_SEC = 10.0
+
+
+class McpParamError(ValueError):
+    """MCP tools/call parameter validation error mapped to JSON-RPC -32602."""
 VALID_MODES = ("read-only", "workspace-write", "danger-full-access")
 WRITE_MODES = frozenset({"workspace-write", "danger-full-access"})
 AGENT_MODES = ("minimal", "standard", "ptc")
@@ -359,6 +399,202 @@ def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             return {}
     return {}
+
+
+def _clip_text(text: str, max_len: int) -> str:
+    if max_len <= 0 or len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3] + "..."
+
+
+def _extract_text_preview(content: Any, max_len: int) -> str:
+    if isinstance(content, str):
+        return _clip_text(" ".join(content.split()), max_len)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+            ):
+                parts.append(block["text"])
+        return _clip_text(" ".join("".join(parts).split()), max_len)
+    return ""
+
+
+def _summarize_tool_args(tool_name: str, raw_args: Any, max_len: int = 200) -> str:
+    args = _parse_tool_args(raw_args)
+    if not args:
+        return _clip_text(str(raw_args), max_len) if raw_args is not None else ""
+    if tool_name == "apply_patch":
+        patch_text = args.get("input") or args.get("patch") or ""
+        if isinstance(patch_text, str):
+            headers = [
+                ln.strip()
+                for ln in patch_text.splitlines()
+                if ln.startswith(("*** Add File: ", "*** Update File: ", "*** Delete File: "))
+            ]
+            if headers:
+                return _clip_text("; ".join(headers), max_len)
+            return f"<patch {len(patch_text)} chars>"
+    for key in ("file_path", "path", "Path", "command", "cmd", "pattern", "query", "url"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return _clip_text(f"{key}={val.strip()}", max_len)
+    try:
+        return _clip_text(json.dumps(args, ensure_ascii=False), max_len)
+    except TypeError:
+        return _clip_text(str(args), max_len)
+
+
+def _trim_trace_event(event: dict[str, Any], target_chars: int) -> dict[str, Any]:
+    trimmed = dict(event)
+    if target_chars < 80:
+        return {"type": trimmed.get("type", "event")}
+    limit = max(40, target_chars - 60)
+    for key in ("preview", "summary", "args_preview", "reason", "message"):
+        if isinstance(trimmed.get(key), str) and len(trimmed[key]) > limit:
+            trimmed[key] = _clip_text(trimmed[key], limit)
+    return trimmed
+
+
+def _extract_trace_event(frame: dict[str, Any], mode: str) -> dict[str, Any] | None:
+    has_id = "id" in frame and frame["id"] is not None
+    method = frame.get("method")
+    params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+
+    if isinstance(frame.get("error"), dict):
+        err = frame["error"]
+        return {
+            "type": "rpc/error",
+            "code": err.get("code"),
+            "message": _clip_text(str(err.get("message") or "JSON-RPC error"), 300),
+        }
+
+    if has_id and isinstance(method, str):
+        if method == "approval/request":
+            return {
+                "type": "approval/request",
+                "tool": str(params.get("toolName") or "unknown"),
+                "call_id": params.get("callId"),
+                "reason": _clip_text(str(params.get("reason") or ""), 240),
+            }
+        if method == "user-question/ask":
+            questions = params.get("questions") if isinstance(params.get("questions"), list) else []
+            return {
+                "type": "user-question/ask",
+                "request_id": params.get("requestId"),
+                "question_count": len(questions),
+            }
+        return None
+
+    if method != "session.event":
+        return None
+    ev = params.get("event")
+    if not isinstance(ev, dict):
+        return None
+    ev_type = ev.get("type")
+    data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+    if ev_type == "step/start":
+        return {"type": "step/start", "turn": data.get("turn"), "step": data.get("step")}
+    if ev_type == "tool/call":
+        tool_name = str(data.get("name") or "")
+        return {
+            "type": "tool/call",
+            "call_id": data.get("callId"),
+            "tool": tool_name,
+            "args_preview": _summarize_tool_args(tool_name, data.get("arguments"), 180 if mode == "outline" else 240),
+        }
+    if ev_type == "tool/result":
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        is_err = bool(data.get("isError") or msg.get("isError"))
+        if mode == "outline" and not is_err:
+            return None
+        summary = _extract_text_preview(msg.get("content") or data.get("content"), 240)
+        return {
+            "type": "tool/result",
+            "call_id": data.get("callId") or msg.get("toolCallId"),
+            "is_error": is_err,
+            "summary": summary,
+        }
+    if ev_type == "assistant/message":
+        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+        preview_cap = 120 if mode == "outline" else 360
+        preview = _extract_text_preview(msg.get("content"), preview_cap)
+        tokens = _extract_usage_tokens(data.get("usage"), data.get("stream"))
+        out: dict[str, Any] = {"type": "assistant/message", "preview": preview}
+        if tokens is not None:
+            out["tokens"] = tokens
+        return out
+    if ev_type in {"compaction/start", "compaction/prune"}:
+        return {"type": ev_type}
+    if ev_type == "turn/end":
+        return {"type": "turn/end", "reason": data.get("reason")}
+    return None
+
+
+def _read_task_trace(
+    task_id: str,
+    log_path: Path,
+    *,
+    mode: str = "tail",
+    limit: int = DEFAULT_TRACE_LIMIT,
+    max_chars: int = DEFAULT_TRACE_MAX_CHARS,
+) -> dict[str, Any]:
+    if mode not in TRACE_MODES:
+        raise ValueError(f"非法 trace_mode={mode!r}，仅支持 {TRACE_MODES}。")
+    effective_limit = max(1, min(MAX_TRACE_LIMIT, int(limit)))
+    budget = MAX_TRACE_MAX_CHARS if max_chars <= 0 else min(int(max_chars), MAX_TRACE_MAX_CHARS)
+
+    total_events = 0
+    matched: list[dict[str, Any]] = []
+    with log_path.open("r", encoding="utf-8", errors="replace") as fp:
+        for line in fp:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                frame = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+            total_events += 1
+            ev = _extract_trace_event(frame, mode)
+            if ev is not None:
+                matched.append(ev)
+
+    matched_events = len(matched)
+    candidates = matched[-effective_limit:] if mode == "tail" else matched[:effective_limit]
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    iterable = reversed(candidates) if mode == "tail" else candidates
+    for ev in iterable:
+        encoded_len = len(json.dumps(ev, ensure_ascii=False)) + 2
+        if selected and used_chars + encoded_len > budget:
+            break
+        if not selected and encoded_len > budget:
+            ev = _trim_trace_event(ev, budget)
+            encoded_len = len(json.dumps(ev, ensure_ascii=False)) + 2
+        selected.append(ev)
+        used_chars += encoded_len
+    if mode == "tail":
+        selected.reverse()
+
+    return {
+        "task_id": task_id,
+        "mode": mode,
+        "total_events": total_events,
+        "matched_events": matched_events,
+        "returned": len(selected),
+        "remaining": max(0, matched_events - len(selected)),
+        "truncated": len(selected) < matched_events,
+        "events": selected,
+    }
 
 
 def _normalize_repo_path(raw: str, repo_root: Path, cwd: Path) -> str:
@@ -964,6 +1200,7 @@ class TaskReport:
     log: str
     report_path: str = ""
     changes: TaskChanges | None = None
+    log_path: str = ""
 
     def format_report(self, max_final_chars: int = 0) -> str:
         body = self.body
@@ -975,8 +1212,318 @@ class TaskReport:
         return f"{self.header}\n---\n{body}"
 
 
+class DshCompanionHost:
+    """托管单个常驻 headless `dsh` 进程（通过 `dsh_companion.mjs` 并发承载多会话）。"""
+
+    def __init__(
+        self,
+        *,
+        cwd: Path,
+        dsh_argv: list[str],
+        dsh_extra_env: dict[str, str] | None = None,
+    ) -> None:
+        self.cwd = cwd.resolve()
+        self.dsh_argv = list(dsh_argv)
+        self.dsh_extra_env = dict(dsh_extra_env or {})
+        self.capabilities: dict[str, Any] = {}
+        self.server_info: dict[str, Any] = {}
+        self.stderr_lines: list[str] = []
+
+        self._temp_patch_path: Path | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdin_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._pending_rpcs: dict[str, Future[Any]] = {}
+        self._rpc_counter = 0
+        self._sessions_lock = threading.Lock()
+        self._sessions: dict[str, DshSdkWorker] = {}
+        self._closed = False
+        self._out_thread: threading.Thread | None = None
+        self._err_thread: threading.Thread | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and self._proc is not None
+            and self._proc.poll() is None
+        )
+
+    def active_session_count(self) -> int:
+        with self._sessions_lock:
+            return len(self._sessions)
+
+    def attach(self, session_id: str, worker: DshSdkWorker) -> None:
+        with self._sessions_lock:
+            self._sessions[session_id] = worker
+
+    def detach(self, session_id: str, worker: DshSdkWorker) -> None:
+        with self._sessions_lock:
+            if self._sessions.get(session_id) is worker:
+                self._sessions.pop(session_id, None)
+
+    def start(self, init_timeout: float = 60.0) -> None:
+        plugin_path = COMPANION_PLUGIN.resolve().as_posix()
+        patch_text = (
+            "- id: sdk-jsonrpc-server\n"
+            "  disabled: true\n"
+            "- insert:\n"
+            "    - id: dsh-companion\n"
+            f"      name: {json.dumps(plugin_path, ensure_ascii=False)}\n"
+        )
+        fd, tmp_name = tempfile.mkstemp(prefix="dsh_companion_", suffix=".yml")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        tmp_path.write_text(patch_text, encoding="utf-8")
+        self._temp_patch_path = tmp_path
+
+        cmd = [
+            *self.dsh_argv,
+            "--profile",
+            "sdk-preset",
+            "--patch",
+            str(PATCH_CORE),
+            "--patch",
+            str(PATCH_SDK),
+            "--patch",
+            str(PATCH_ALL_PRESETS),
+            "--patch",
+            str(tmp_path),
+        ]
+        env = os.environ.copy()
+        if self.dsh_extra_env:
+            env.update(self.dsh_extra_env)
+        env[ANTI_RECURSION_ENV] = "1"
+
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+        )
+        self._out_thread = threading.Thread(target=self._read_stdout, daemon=True, name="dsh-companion-out")
+        self._err_thread = threading.Thread(target=self._read_stderr, daemon=True, name="dsh-companion-err")
+        self._out_thread.start()
+        self._err_thread.start()
+
+        try:
+            res = self.rpc_call(
+                "initialize",
+                {
+                    "cwd": str(self.cwd),
+                    "approvalRequests": True,
+                    "provider": "opencode-go",
+                    "model": "deepseek-v4.1-flash",
+                    "reasoningEffort": DEFAULT_REASONING_EFFORT,
+                    "capabilities": {"userQuestions": True},
+                },
+                timeout=init_timeout,
+                tag="init",
+            )
+        except Exception as exc:
+            self.close(graceful=False)
+            stderr_tail = "\n".join(self.stderr_lines[-10:])
+            detail = f"{exc}" + (f"\nstderr:\n{stderr_tail}" if stderr_tail else "")
+            raise RuntimeError(f"初始化 dsh companion 失败: {detail}") from exc
+
+        caps = res.get("capabilities") if isinstance(res, dict) and isinstance(res.get("capabilities"), dict) else {}
+        if caps.get("multiSession") is not True:
+            self.close(graceful=False)
+            raise CompanionUnsupportedError("后端未声明 capabilities.multiSession=true，回退到标准 sdk-preset 模式。")
+        self.capabilities = caps
+        if isinstance(res, dict) and isinstance(res.get("serverInfo"), dict):
+            self.server_info = res["serverInfo"]
+
+    def send_frame(self, frame: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise OSError("dsh companion stdin 不可用")
+        raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._stdin_lock:
+            self._proc.stdin.write(raw)
+            self._proc.stdin.flush()
+
+    def rpc_call(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        timeout: float | None,
+        tag: str = "host",
+    ) -> Any:
+        with self._rpc_lock:
+            self._rpc_counter += 1
+            rpc_id = f"cmp_{tag}_{self._rpc_counter}"
+            fut: Future[Any] = Future()
+            self._pending_rpcs[rpc_id] = fut
+
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+        if params is not None:
+            frame["params"] = params
+        try:
+            self.send_frame(frame)
+        except Exception:
+            with self._rpc_lock:
+                self._pending_rpcs.pop(rpc_id, None)
+            raise
+
+        return fut.result(timeout=timeout)
+
+    def cancel_session(self, session_id: str, timeout: float = 10.0) -> dict[str, Any]:
+        if not self.is_alive():
+            return {"cancelled": False}
+        res = self.rpc_call("session/cancel", {"sessionId": session_id}, timeout=timeout, tag="cancel")
+        return res if isinstance(res, dict) else {"cancelled": True}
+
+    def close_session(self, session_id: str, timeout: float = 10.0) -> dict[str, Any]:
+        if not self.is_alive():
+            return {"closed": False}
+        res = self.rpc_call("session/close", {"sessionId": session_id}, timeout=timeout, tag="close")
+        return res if isinstance(res, dict) else {"closed": True}
+
+    def _fail_all_pending(self, exc: Exception) -> None:
+        with self._rpc_lock:
+            pending = list(self._pending_rpcs.values())
+            self._pending_rpcs.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(exc)
+
+    def _read_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            for raw in self._proc.stderr:
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                self.stderr_lines.append(line)
+                if len(self.stderr_lines) > MAX_STDERR_TAIL:
+                    self.stderr_lines = self.stderr_lines[-MAX_STDERR_TAIL:]
+        except OSError:
+            pass
+
+    def _read_stdout(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for raw in self._proc.stdout:
+                line = raw.decode("utf-8", errors="replace")
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    frame = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(frame, dict):
+                    self._handle_incoming_frame(line, frame)
+        except OSError:
+            pass
+        finally:
+            self._fail_all_pending(EOFError("dsh companion stdout 流已关闭"))
+            with self._sessions_lock:
+                workers = list(self._sessions.values())
+            for w in workers:
+                w._handle_stream_closed("dsh companion 子进程意外退出")
+
+    def _handle_incoming_frame(self, raw_line: str, frame: dict[str, Any]) -> None:
+        has_id = "id" in frame and frame["id"] is not None
+        method = frame.get("method")
+        if has_id and isinstance(method, str):
+            params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+            sid = str(params.get("sessionId") or "")
+            with self._sessions_lock:
+                worker = self._sessions.get(sid)
+            if worker is not None:
+                worker._write_raw_log_line(raw_line)
+                worker._handle_server_request(frame["id"], method, params)
+                return
+            try:
+                if method == "approval/request":
+                    self.send_frame({"jsonrpc": "2.0", "id": frame["id"], "result": {"outcome": "cancelled"}})
+                elif method == "user-question/ask":
+                    self.send_frame({"jsonrpc": "2.0", "id": frame["id"], "result": {"cancelled": True}})
+                else:
+                    self.send_frame({"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32601, "message": f"unknown session for {method}"}})
+            except OSError:
+                pass
+            return
+
+        if has_id:
+            rpc_id = str(frame["id"])
+            with self._rpc_lock:
+                fut = self._pending_rpcs.pop(rpc_id, None)
+            if fut is None or fut.done():
+                return
+            err = frame.get("error")
+            if isinstance(err, dict):
+                fut.set_exception(RuntimeError(str(err.get("message") or "JSON-RPC error")))
+            else:
+                fut.set_result(frame.get("result"))
+            return
+
+        if isinstance(method, str):
+            params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+            sid = str(params.get("sessionId") or "")
+            with self._sessions_lock:
+                worker = self._sessions.get(sid)
+            if worker is not None:
+                worker._write_raw_log_line(raw_line)
+                worker._handle_notification(method, params)
+
+    def close(self, graceful: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with self._sessions_lock:
+            workers = list(self._sessions.values())
+            self._sessions.clear()
+        for w in workers:
+            w._handle_stream_closed("dsh companion 已关闭")
+
+        if graceful and self._proc is not None and self._proc.poll() is None:
+            try:
+                self.rpc_call("shutdown", {}, timeout=3.0, tag="shutdown")
+            except Exception:
+                pass
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if self._proc is not None:
+            _kill_process_tree(self._proc)
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+        self._fail_all_pending(RuntimeError("dsh companion 已关闭"))
+        if self._out_thread is not None:
+            self._out_thread.join(timeout=2.0)
+        if self._err_thread is not None:
+            self._err_thread.join(timeout=2.0)
+        if self._temp_patch_path is not None:
+            try:
+                self._temp_patch_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._temp_patch_path = None
+
+
 class DshSdkWorker:
-    """管理单个 `dsh --profile sdk-preset` 子进程与单会话状态机。"""
+    """管理单个 `dsh --profile sdk-preset` 子进程与单会话状态机（支持挂载共享 DshCompanionHost）。"""
 
     def __init__(
         self,
@@ -996,6 +1543,7 @@ class DshSdkWorker:
         dsh_argv: list[str],
         dsh_extra_env: dict[str, str] | None = None,
         on_state_change: Callable[[], None] | None = None,
+        host: DshCompanionHost | None = None,
     ) -> None:
         self.task_id = task_id
         self.session_id = session_id
@@ -1018,6 +1566,7 @@ class DshSdkWorker:
         self.dsh_argv = list(dsh_argv)
         self.dsh_extra_env = dict(dsh_extra_env or {})
         self._on_state_change = on_state_change
+        self._host = host
         self.sessions_served: int = 1
         self._served_session_ids: set[str] = {session_id}
 
@@ -1081,7 +1630,37 @@ class DshSdkWorker:
         self._out_thread: threading.Thread | None = None
         self._err_thread: threading.Thread | None = None
 
+    @property
+    def is_companion(self) -> bool:
+        return self._host is not None
+
     def start(self, init_timeout: float = 60.0) -> None:
+        if self._host is not None:
+            self._host.attach(self.session_id, self)
+            try:
+                if self.resumed_from_disk:
+                    resume_params: dict[str, Any] = {
+                        "sessionId": self.session_id,
+                        "agentPreset": self.agent_mode,
+                        "reasoningEffort": self.reasoning_effort,
+                        "cwd": str(self.cwd),
+                    }
+                    if self.mode:
+                        resume_params["permissionMode"] = self.mode
+                    self._rpc_call("session/resume", resume_params, timeout=init_timeout)
+            except Exception as exc:
+                self._host.detach(self.session_id, self)
+                self.close(graceful=False)
+                stderr_tail = "\n".join(self._host.stderr_lines[-10:])
+                detail = f"{exc}" + (f"\nstderr:\n{stderr_tail}" if stderr_tail else "")
+                raise RuntimeError(f"在 companion 进程上初始化/恢复会话失败: {detail}") from exc
+            with self.cond:
+                self.status = "idle"
+                self.phase = "idle"
+                self.state_seq += 1
+                self.cond.notify_all()
+            return
+
         cmd = [
             *self.dsh_argv,
             "--profile",
@@ -1233,6 +1812,8 @@ class DshSdkWorker:
         self.prepare_turn(task_id)
 
     def is_alive(self) -> bool:
+        if self._host is not None:
+            return not self.closed and self._host.is_alive()
         return (
             not self.closed
             and self._proc is not None
@@ -1343,13 +1924,21 @@ class DshSdkWorker:
     def start_turn(self, task_text: str, timeout: float = 30.0) -> None:
         turn_gen = self._turn_generation
         before = _workspace_state(self.repo_root) if self.mode in WRITE_MODES else None
+        prompt_params: dict[str, Any] = {
+            "sessionId": self.session_id,
+            "contentBlocks": [{"type": "text", "text": task_text}],
+        }
+        if self._host is not None:
+            self._host.attach(self.session_id, self)
+            prompt_params["agentPreset"] = self.agent_mode
+            prompt_params["reasoningEffort"] = self.reasoning_effort
+            prompt_params["cwd"] = str(self.cwd)
+            if self.mode:
+                prompt_params["permissionMode"] = self.mode
         try:
             self._rpc_call(
                 "session/prompt",
-                {
-                    "sessionId": self.session_id,
-                    "contentBlocks": [{"type": "text", "text": task_text}],
-                },
+                prompt_params,
                 timeout=timeout,
             )
         except Exception as exc:
@@ -1433,7 +2022,10 @@ class DshSdkWorker:
         with self.cond:
             req = self.pending_request
             if req is None or req.kind != "approval" or req.request_id != request_id:
-                raise ValueError(f"未找到匹配的待审批请求 request_id={request_id}")
+                raise ValueError(
+                    f"未找到匹配的待审批请求 request_id={request_id}；"
+                    f"请调用 dsh_manage(action='status', task_id='{self.task_id}') 确认当前挂起的 request_id。"
+                )
             rpc_id = req.rpc_id
             self.pending_request = None
             self.status = "running"
@@ -1456,7 +2048,10 @@ class DshSdkWorker:
         with self.cond:
             req = self.pending_request
             if req is None or req.kind != "question" or req.request_id != request_id:
-                raise ValueError(f"未找到匹配的待回答提问 request_id={request_id}")
+                raise ValueError(
+                    f"未找到匹配的待回答提问 request_id={request_id}；"
+                    f"请调用 dsh_manage(action='status', task_id='{self.task_id}') 确认当前挂起的 request_id。"
+                )
             rpc_id = req.rpc_id
             self.pending_request = None
             self.status = "running"
@@ -1469,6 +2064,47 @@ class DshSdkWorker:
         )
         self._send_frame({"jsonrpc": "2.0", "id": rpc_id, "result": result})
 
+    def run_command(self, line: str, timeout: float = 60.0) -> dict[str, Any]:
+        with self.cond:
+            if self.closed or not self.is_alive():
+                raise RuntimeError(
+                    f"任务 {self.task_id} 的 dsh 进程已退出，无法执行 {line!r}；"
+                    f"请省略 session_id 或传入 session_id={self.session_id} 启动新回合。"
+                )
+            if self.status in {"running", "starting"}:
+                raise RuntimeError(
+                    f"任务 {self.task_id} 仍在运行中，无法执行 {line!r}；"
+                    f"请先调用 dsh_wait(task_ids=['{self.task_id}']) 等待完成。"
+                )
+            if self.status in {"needs_approval", "needs_input"}:
+                raise RuntimeError(
+                    f"任务 {self.task_id} 正在等待交互（{self.status}），无法执行 {line!r}；"
+                    "请先通过 dsh_approve/dsh_answer 完成当前交互。"
+                )
+        try:
+            res = self._rpc_call(
+                "session/query",
+                {
+                    "sessionId": self.session_id,
+                    "contentBlocks": [{"type": "text", "text": line}],
+                },
+                timeout=timeout,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"执行 {line!r}（session/query）失败: {exc}；"
+                "若底层 dsh 不支持 session/query 或会话已满，请省略 session_id 启动新会话。"
+            ) from exc
+        self._flush_log()
+        return res if isinstance(res, dict) else {"result": res}
+
+    def cancel_turn(self) -> None:
+        if self._host is not None:
+            try:
+                self._host.cancel_session(self.session_id)
+            except Exception:
+                pass
+
     def close(self, graceful: bool = True) -> None:
         with self.cond:
             if self.closed:
@@ -1477,6 +2113,38 @@ class DshSdkWorker:
             req = self.pending_request
             self.pending_request = None
             self.cond.notify_all()
+
+        if self._host is not None:
+            if req is not None and self._host.is_alive():
+                try:
+                    if req.kind == "approval":
+                        self._send_frame({
+                            "jsonrpc": "2.0",
+                            "id": req.rpc_id,
+                            "result": {"outcome": "cancelled"},
+                        })
+                    elif req.kind == "question":
+                        self._send_frame({
+                            "jsonrpc": "2.0",
+                            "id": req.rpc_id,
+                            "result": {"cancelled": True},
+                        })
+                except OSError:
+                    pass
+            self._host.detach(self.session_id, self)
+            if graceful and self._host.is_alive():
+                try:
+                    self._host.close_session(self.session_id)
+                except Exception:
+                    pass
+            with self._log_lock:
+                try:
+                    if not self._log_fp.closed:
+                        self._log_fp.flush()
+                        self._log_fp.close()
+                except OSError:
+                    pass
+            return
 
         if req is not None and self._proc is not None and self._proc.poll() is None:
             try:
@@ -1556,6 +2224,8 @@ class DshSdkWorker:
         params: dict[str, Any] | None,
         timeout: float | None,
     ) -> Any:
+        if self._host is not None:
+            return self._host.rpc_call(method, params, timeout, tag=self.task_id)
         with self._rpc_lock:
             self._rpc_counter += 1
             rpc_id = f"sdk_{self.task_id}_{self._rpc_counter}"
@@ -1575,6 +2245,9 @@ class DshSdkWorker:
         return fut.result(timeout=timeout)
 
     def _send_frame(self, frame: dict[str, Any]) -> None:
+        if self._host is not None:
+            self._host.send_frame(frame)
+            return
         if self._proc is None or self._proc.stdin is None:
             raise OSError("dsh stdin 不可用")
         raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
@@ -1601,21 +2274,46 @@ class DshSdkWorker:
         except OSError:
             pass
 
+    def _write_raw_log_line(self, line: str) -> None:
+        now = time.monotonic()
+        with self._log_lock:
+            try:
+                if not self._log_fp.closed:
+                    self._log_fp.write(line)
+                    if (now - self._last_log_flush_at) >= LOG_FLUSH_INTERVAL_SEC:
+                        self._log_fp.flush()
+                        self._last_log_flush_at = now
+            except OSError:
+                pass
+
+    def _handle_stream_closed(self, error_msg: str) -> None:
+        self._flush_log()
+        self._fail_all_pending(EOFError(error_msg))
+        with self.cond:
+            if not self.closed and self.status in {"running", "needs_approval", "needs_input"}:
+                self._flush_pending_writes_locked()
+                self.status = "failed"
+                self.phase = "failed"
+                self.current_tool = None
+                self.inflight_tools.clear()
+                self.error = self.error or error_msg
+                self.pending_request = None
+                self.finished_at = time.monotonic()
+                self.state_seq += 1
+                self.cond.notify_all()
+                should_write = True
+            else:
+                should_write = False
+        if should_write:
+            self.write_report_file()
+            self._emit_state_change()
+
     def _read_stdout(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         try:
             for raw in self._proc.stdout:
                 line = raw.decode("utf-8", errors="replace")
-                now = time.monotonic()
-                with self._log_lock:
-                    try:
-                        if not self._log_fp.closed:
-                            self._log_fp.write(line)
-                            if (now - self._last_log_flush_at) >= LOG_FLUSH_INTERVAL_SEC:
-                                self._log_fp.flush()
-                                self._last_log_flush_at = now
-                    except OSError:
-                        pass
+                self._write_raw_log_line(line)
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -1628,26 +2326,7 @@ class DshSdkWorker:
         except OSError:
             pass
         finally:
-            self._flush_log()
-            self._fail_all_pending(EOFError("dsh stdout 流已关闭"))
-            with self.cond:
-                if not self.closed and self.status in {"running", "needs_approval", "needs_input"}:
-                    self._flush_pending_writes_locked()
-                    self.status = "failed"
-                    self.phase = "failed"
-                    self.current_tool = None
-                    self.inflight_tools.clear()
-                    self.error = self.error or "dsh 子进程意外退出"
-                    self.pending_request = None
-                    self.finished_at = time.monotonic()
-                    self.state_seq += 1
-                    self.cond.notify_all()
-                    should_write = True
-                else:
-                    should_write = False
-            if should_write:
-                self.write_report_file()
-                self._emit_state_change()
+            self._handle_stream_closed("dsh 子进程意外退出")
 
     def _handle_incoming_frame(self, frame: dict[str, Any]) -> None:
         has_id = "id" in frame and frame["id"] is not None
@@ -2067,11 +2746,12 @@ class DshSdkWorker:
             rel_log,
             report_path=rel_report,
             changes=changes,
+            log_path=str(self.log_path),
         )
 
 
 class DshSubagentManager:
-    """管理所有活跃与可复用的 DshSdkWorker。"""
+    """管理所有活跃与可复用的 DshSdkWorker（默认优先复用单个常驻 DshCompanionHost）。"""
 
     def __init__(
         self,
@@ -2080,11 +2760,13 @@ class DshSubagentManager:
         log_dir: Path,
         dsh_bin: str | None = None,
         idle_ttl: float = 600.0,
+        use_companion: bool = True,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.log_dir = log_dir
         self.dsh_bin = dsh_bin
         self.idle_ttl = idle_ttl
+        self.use_companion = bool(use_companion)
 
         self._lock = threading.Lock()
         self._state_cond = threading.Condition(self._lock)
@@ -2093,9 +2775,63 @@ class DshSubagentManager:
         self._starting: set[str] = set()
         self._starting_write_sid: str | None = None
         self._results: dict[str, tuple[float, TaskReport]] = {}
+        self._companion_lock = threading.Lock()
+        self._companion: DshCompanionHost | None = None
+        self._companion_failed_reason: str | None = None
         self._stop = threading.Event()
         self._cleaner = threading.Thread(target=self._cleanup_loop, daemon=True)
         self._cleaner.start()
+
+    def companion_status(self) -> dict[str, Any]:
+        with self._companion_lock:
+            host = self._companion
+            reason = self._companion_failed_reason
+        alive = host is not None and host.is_alive()
+        return {
+            "enabled": self.use_companion,
+            "active": alive,
+            "pid": host.pid if alive and host is not None else None,
+            "active_sessions": host.active_session_count() if alive and host is not None else 0,
+            "fallback_reason": reason,
+        }
+
+    def _should_use_companion(self, mode: str, extra_dirs: list[str]) -> bool:
+        if not self.use_companion:
+            return False
+        if not COMPANION_PLUGIN.is_file() or not PATCH_ALL_PRESETS.is_file():
+            return False
+        if mode == "workspace-write" and extra_dirs:
+            return False
+        with self._companion_lock:
+            if self._companion_failed_reason is not None:
+                return False
+        return True
+
+    def _ensure_companion(self) -> DshCompanionHost | None:
+        with self._companion_lock:
+            if self._companion is not None and self._companion.is_alive():
+                return self._companion
+            if self._companion_failed_reason is not None:
+                return None
+            if self._companion is not None:
+                dead = self._companion
+                self._companion = None
+                threading.Thread(target=dead.close, kwargs={"graceful": False}, daemon=True).start()
+            try:
+                dsh_argv, dsh_extra_env = _prepare_dsh_command(self.dsh_bin)
+                host = DshCompanionHost(
+                    cwd=self.repo_root,
+                    dsh_argv=dsh_argv,
+                    dsh_extra_env=dsh_extra_env,
+                )
+                host.start()
+                self._companion = host
+                return host
+            except Exception as exc:
+                self._companion = None
+                self._companion_failed_reason = str(exc)
+                _log_diag(f"companion 模式不可用，自动回退到标准 sdk-preset 进程模式: {exc}")
+                return None
 
     def notify_waiters(self) -> None:
         with self._lock:
@@ -2201,9 +2937,14 @@ class DshSubagentManager:
             # 模式写入新会话标识，跨进程恢复时无需依赖可过期的任务缓存。
             match = re.fullmatch(r"session-(minimal|standard|ptc)-[0-9a-f-]{36}", session_id)
             if not match:
-                raise ValueError("无法确定旧会话的 agent_mode，请新建会话。")
+                raise ValueError(
+                    "无法确定旧会话的 agent_mode，请省略 session_id 以新建会话。"
+                )
             if agent_mode is not None and agent_mode != match[1]:
-                raise ValueError("续跑不能切换 agent_mode，请新建会话。")
+                raise ValueError(
+                    f"续跑不能切换 agent_mode（原={match[1]!r}，请求={agent_mode!r}）；"
+                    "请保持原 agent_mode，或省略 session_id 新建会话。"
+                )
             agent_mode = match[1]
         elif agent_mode is None:
             agent_mode = "minimal"
@@ -2212,12 +2953,15 @@ class DshSubagentManager:
         # 原子检查会话启动权与全局单写互斥锁，避免并发修改交叉污染工作区。
         with self._lock:
             if sid in self._starting:
-                raise RuntimeError(f"会话 {sid} 正在启动，无法并发派发新回合。")
+                raise RuntimeError(f"会话 {sid} 正在启动或执行维护命令，请稍后重试或省略 session_id 新建会话。")
             self._prune_results_locked()
             tid = self._session_index.get(sid)
             worker = self._workers.get(tid) if tid else None
             if worker and worker.status not in {"idle", "completed", "failed"}:
-                raise RuntimeError(f"会话 {sid} 当前状态为 {worker.status}，无法开启新回合。")
+                raise RuntimeError(
+                    f"会话 {sid} 当前状态为 {worker.status}，无法开启新回合；"
+                    "请先通过 dsh_wait/dsh_approve/dsh_answer 结束当前回合，或省略 session_id 新建会话。"
+                )
             previous: DshSdkWorker | TaskReport | None = worker
             if previous is None and tid is not None:
                 previous = self._results[tid][1]
@@ -2230,7 +2974,8 @@ class DshSubagentManager:
                     resolved_mode = previous.mode if previous else "danger-full-access"
             if session_id and agent_mode == "ptc" and previous is not None and resolved_mode != previous.mode:
                 raise ValueError(
-                    f"PTC 会话中途禁止切换权限 mode（原={previous.mode!r}，请求={resolved_mode!r}），请保持原权限或新建会话。"
+                    f"PTC 会话中途禁止切换权限 mode（原={previous.mode!r}，请求={resolved_mode!r}）；"
+                    f"请保持 mode={previous.mode!r}，或省略 session_id 新建会话。"
                 )
             resolved_effort = (
                 reasoning_effort
@@ -2243,7 +2988,8 @@ class DshSubagentManager:
                 holder = self._find_active_write_holder_locked()
                 if holder is not None:
                     raise RuntimeError(
-                        f"工作区写锁正被 {holder} 占用；在修改任务完成前仅允许并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
+                        f"工作区写锁正被 {holder} 占用；在修改任务完成前仅允许并发派发 "
+                        "mode='read-only' 或 role='recon'/'verify' 的只读任务，或先调用 dsh_wait 等待当前写任务结束。"
                     )
                 self._starting_write_sid = sid
                 acquired_write_slot = True
@@ -2291,13 +3037,14 @@ class DshSubagentManager:
                     self._archive_locked(worker)
                 worker.close(graceful=True)
 
-            # 尝试从同配置空闲进程借用池中复用现有 dsh 进程，避免冷启动
+            # 尝试从同配置空闲进程借用池中复用现有标准 dsh 进程，避免冷启动
             borrowed: DshSdkWorker | None = None
             with self._lock:
                 candidates = [
                     w
                     for w in self._workers.values()
                     if w.status in {"idle", "completed", "failed"}
+                    and not w.is_companion
                     and w.session_id not in self._starting
                     and w.is_alive()
                     and w.sessions_served < MAX_SESSIONS_PER_WORKER
@@ -2364,6 +3111,9 @@ class DshSubagentManager:
         extra_dirs: list[str], label: str | None,
         cancelled: threading.Event | None,
     ) -> str:
+        host: DshCompanionHost | None = None
+        if self._should_use_companion(mode, extra_dirs):
+            host = self._ensure_companion()
         dsh_argv, dsh_extra_env = _prepare_dsh_command(self.dsh_bin)
         task_id = f"tsk-{uuid.uuid4().hex[:8]}"
         with self._lock:
@@ -2385,6 +3135,7 @@ class DshSubagentManager:
             dsh_argv=dsh_argv,
             dsh_extra_env=dsh_extra_env,
             on_state_change=self.notify_waiters,
+            host=host,
         )
         worker.start()
 
@@ -2402,11 +3153,17 @@ class DshSubagentManager:
         worker.start_turn(task)
         return task_id
 
+    def _missing_task_error(self, task_id: str) -> KeyError:
+        return KeyError(
+            f"未找到 task_id={task_id}。请先调用 dsh_manage(action='list') 查看当前任务"
+            f"（已归档结果最多保留 {MAX_CACHED_RESULTS} 条 / 1 小时）。"
+        )
+
     def get_worker(self, task_id: str) -> DshSdkWorker:
         with self._lock:
             worker = self._workers.get(task_id)
         if worker is None:
-            raise KeyError(f"未找到 task_id={task_id}")
+            raise self._missing_task_error(task_id)
         return worker
 
     def get_task(self, task_id: str) -> TaskReport:
@@ -2416,7 +3173,96 @@ class DshSubagentManager:
                 return self._results[task_id][1]
             if task_id in self._workers:
                 return self._workers[task_id].snapshot()
-        raise KeyError(f"未找到 task_id={task_id}")
+        raise self._missing_task_error(task_id)
+
+    def get_trace(
+        self,
+        task_id: str,
+        *,
+        trace_mode: str = "tail",
+        limit: int = DEFAULT_TRACE_LIMIT,
+        max_chars: int = DEFAULT_TRACE_MAX_CHARS,
+    ) -> str:
+        worker: DshSdkWorker | None = None
+        report: TaskReport | None = None
+        with self._lock:
+            self._prune_results_locked()
+            if task_id in self._workers:
+                worker = self._workers[task_id]
+            elif task_id in self._results:
+                report = self._results[task_id][1]
+            else:
+                raise self._missing_task_error(task_id)
+
+        if worker is not None:
+            worker._flush_log()
+            log_path = worker.log_path
+        else:
+            assert report is not None
+            if report.log_path:
+                log_path = Path(report.log_path)
+            else:
+                candidate = Path(report.log)
+                log_path = candidate if candidate.is_absolute() else (self.repo_root / candidate)
+
+        if not log_path.is_file():
+            raise FileNotFoundError(
+                f"任务 {task_id} 的日志文件不存在或已被清理: {log_path}。"
+                "请确认该任务是否仍在保留期内（dsh_manage(action='list')）。"
+            )
+        payload = _read_task_trace(
+            task_id,
+            log_path,
+            mode=trace_mode,
+            limit=limit,
+            max_chars=max_chars,
+        )
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    def compact_task(self, task_id: str, *, timeout: float = 60.0) -> dict[str, Any]:
+        with self._lock:
+            self._prune_results_locked()
+            worker = self._workers.get(task_id)
+            if worker is None:
+                if task_id in self._results:
+                    report = self._results[task_id][1]
+                    raise RuntimeError(
+                        f"任务 {task_id} 已归档或进程已关闭，无法执行 /compact；"
+                        f"如需继续对话，请传入 session_id={report.session_id} 启动新回合。"
+                    )
+                raise self._missing_task_error(task_id)
+            sid = worker.session_id
+            if sid in self._starting:
+                raise RuntimeError(f"会话 {sid} 正在启动或执行其他维护命令，请稍后再试。")
+            if worker.status in {"running", "starting"}:
+                raise RuntimeError(
+                    f"任务 {task_id} 仍在运行中，无法执行 /compact；"
+                    f"请先调用 dsh_wait(task_ids=['{task_id}']) 等待结束后再试。"
+                )
+            if worker.status in {"needs_approval", "needs_input"}:
+                raise RuntimeError(
+                    f"任务 {task_id} 正在等待交互（{worker.status}），无法执行 /compact；"
+                    "请先通过 dsh_approve/dsh_answer 完成当前交互。"
+                )
+            if not worker.is_alive():
+                raise RuntimeError(
+                    f"任务 {task_id} 的 dsh 进程已退出，无法执行 /compact；"
+                    f"请传入 session_id={sid} 或省略 session_id 启动新回合。"
+                )
+            self._starting.add(sid)
+        try:
+            res = worker.run_command("/compact", timeout=timeout)
+            return {
+                "task_id": task_id,
+                "session_id": sid,
+                "command": "/compact",
+                "status": "ok",
+                "result": res,
+            }
+        finally:
+            with self._lock:
+                self._starting.discard(sid)
+                self._state_cond.notify_all()
 
     def get_changes(
         self,
@@ -2437,7 +3283,7 @@ class DshSubagentManager:
                 report = self._results[task_id][1]
                 changes = report.changes or TaskChanges(task_id=task_id, files=(), diffs_by_path=())
             else:
-                raise KeyError(f"未找到 task_id={task_id}")
+                raise self._missing_task_error(task_id)
         return changes.format_changes(
             detail=detail,
             path_filter=path,
@@ -2472,7 +3318,7 @@ class DshSubagentManager:
                     elif tid in self._results:
                         tasks.append(self._results[tid][1])
                     else:
-                        raise KeyError(f"未找到 task_id={tid}")
+                        raise self._missing_task_error(tid)
                 statuses = [t.status for t in tasks]
                 ready = all if wait_all else any
                 now = time.monotonic()
@@ -2517,7 +3363,7 @@ class DshSubagentManager:
             if worker is None:
                 if task_id in self._results:
                     return self._results[task_id][1]
-                raise KeyError(f"未找到 task_id={task_id}")
+                raise self._missing_task_error(task_id)
             with worker.cond:
                 if worker.status in TERMINAL_STATUSES:
                     return worker.snapshot()
@@ -2533,6 +3379,8 @@ class DshSubagentManager:
             self._archive_locked(worker)
             self._state_cond.notify_all()
             report = self._results[task_id][1]
+        if worker.is_companion:
+            worker.cancel_turn()
         worker.close()
         return report
 
@@ -2549,19 +3397,23 @@ class DshSubagentManager:
             self._workers.clear()
             self._session_index.clear()
             self._state_cond.notify_all()
-        if not workers:
-            return
-        if len(workers) == 1:
-            workers[0].close(graceful=True)
-            return
-        threads = [
-            threading.Thread(target=w.close, kwargs={"graceful": True}, daemon=True)
-            for w in workers
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=8.0)
+        if workers:
+            if len(workers) == 1:
+                workers[0].close(graceful=True)
+            else:
+                threads = [
+                    threading.Thread(target=w.close, kwargs={"graceful": True}, daemon=True)
+                    for w in workers
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=8.0)
+        with self._companion_lock:
+            host = self._companion
+            self._companion = None
+        if host is not None:
+            host.close(graceful=True)
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -2724,7 +3576,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dsh_manage",
         "description": (
-            "查询或取消当前 MCP 服务端托管的 dsh 子代理会话，或查看服务端队列与写锁指标。"
+            "查询或取消当前 MCP 服务端托管的 dsh 子代理会话，查看队列/写锁指标，"
+            "按有界预算渐进读取 `.jsonl` 高信号事件轨迹（trace，不受冷却限制），或向空闲存活会话发送 `/compact`。"
             "注意：任务运行中对 list/status 启用冷却限频，等待完成请直接调用阻塞式 dsh_wait，勿高频轮询。"
         ),
         "inputSchema": {
@@ -2732,9 +3585,31 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "status", "cancel", "cancel_all", "metrics"],
+                    "enum": list(MANAGE_ACTIONS),
                 },
-                "task_id": {"type": "string", "description": "action 为 status 或 cancel 时必填。"},
+                "task_id": {
+                    "type": "string",
+                    "description": "action 为 status、cancel、trace 或 compact 时必填。",
+                },
+                "trace_mode": {
+                    "type": "string",
+                    "enum": list(TRACE_MODES),
+                    "default": "tail",
+                    "description": "仅 action=trace 时生效：tail 返回最近高信号事件；outline 返回结构化骨架事件。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "default": DEFAULT_TRACE_LIMIT,
+                    "minimum": 1,
+                    "maximum": MAX_TRACE_LIMIT,
+                    "description": "仅 action=trace 时生效：最多返回事件数（1..200，默认 20）。",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "default": DEFAULT_TRACE_MAX_CHARS,
+                    "minimum": 0,
+                    "description": f"仅 action=trace 时生效：字符预算（默认 {DEFAULT_TRACE_MAX_CHARS}，0 表示安全上限 {MAX_TRACE_MAX_CHARS}）。",
+                },
             },
             "required": ["action"],
         },
@@ -2770,8 +3645,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
-class McpStdioServer:
-    """零依赖 JSON-RPC 2.0 stdio MCP 服务端。"""
+class McpProtocolHandler:
+    """传输无关的 MCP JSON-RPC 2.0 协议与工具调度核心（供 stdio 与 HTTP/SSE 复用）。"""
 
     def __init__(
         self,
@@ -2783,7 +3658,6 @@ class McpStdioServer:
         self.manager = manager
         self.poll_cooldown_sec = max(0.0, float(poll_cooldown_sec))
         self.progress_interval_sec = max(0.0, float(progress_interval_sec))
-        self._stdout_lock = threading.Lock()
         # 拆分控制、短派发与长等待三类线程池，避免长等待阻塞派发或控制查询。
         self._control = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-control")
         self._dispatch = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-dispatch")
@@ -2801,7 +3675,9 @@ class McpStdioServer:
         self._total_requests: int = 0
         self._recent_requests: deque[dict[str, Any]] = deque(maxlen=20)
 
-    def _select_pool(self, tool_name: str, args: dict[str, Any]) -> tuple[str, ThreadPoolExecutor]:
+    def select_pool(self, tool_name: str, args: dict[str, Any]) -> tuple[str, ThreadPoolExecutor]:
+        if tool_name == "dsh_manage" and args.get("action") == "compact":
+            return "dispatch", self._dispatch
         if tool_name in {"dsh_manage", "dsh_changes"}:
             return "control", self._control
         if tool_name == "dsh_spawn":
@@ -2810,28 +3686,195 @@ class McpStdioServer:
             return "dispatch", self._dispatch
         return "wait", self._wait_pool
 
-    def _send(self, frame: dict[str, Any]) -> None:
-        raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
-        with self._stdout_lock:
-            sys.stdout.buffer.write(raw)
-            sys.stdout.buffer.flush()
+    @staticmethod
+    def is_long_running_call(tool_name: str, args: dict[str, Any]) -> bool:
+        if tool_name in LONG_RUNNING_TOOLS:
+            return True
+        if tool_name in {"dsh_approve", "dsh_answer"} and args.get("wait") is not False:
+            return True
+        return False
 
-    def _send_result(self, req_id: str | int, result: Any) -> None:
-        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+    def handle_initialize(self, params: dict[str, Any]) -> dict[str, Any]:
+        client_ver = params.get("protocolVersion")
+        proto = (
+            client_ver
+            if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS
+            else DEFAULT_PROTOCOL_VERSION
+        )
+        return {
+            "protocolVersion": proto,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "dsh-subagent", "version": "0.2.0"},
+            "instructions": SERVER_INSTRUCTIONS,
+        }
 
-    def _send_error(self, req_id: str | int, code: int, message: str) -> None:
-        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+    def handle_tools_list(self) -> dict[str, Any]:
+        return {"tools": TOOL_DEFINITIONS}
 
-    def _send_progress(self, token: str | int, progress: int, message: str) -> None:
-        self._send({
-            "jsonrpc": "2.0",
-            "method": "notifications/progress",
-            "params": {
-                "progressToken": token,
-                "progress": progress,
-                "message": message,
-            },
-        })
+    def handle_notification(self, frame: dict[str, Any]) -> None:
+        method = frame.get("method")
+        if method == "notifications/cancelled" and isinstance(frame.get("params"), dict):
+            target = frame["params"].get("requestId")
+            if isinstance(target, (str, int)):
+                self.cancel_request(target)
+
+    def register_request(self, req_id: str | int, event: threading.Event | None = None) -> threading.Event | None:
+        with self._requests_lock:
+            if req_id in self._requests:
+                return None
+            ev = event if event is not None else threading.Event()
+            self._requests[req_id] = ev
+            return ev
+
+    def unregister_request(self, req_id: str | int) -> None:
+        with self._requests_lock:
+            self._requests.pop(req_id, None)
+
+    def cancel_request(self, req_id: str | int) -> None:
+        with self._requests_lock:
+            event = self._requests.get(req_id)
+            if event is not None:
+                event.set()
+        self.manager.notify_waiters()
+
+    def _require_non_empty_str(self, tool_name: str, args: dict[str, Any], key: str, hint: str = "") -> str:
+        if key not in args or args[key] is None:
+            suffix = f" {hint}" if hint else ""
+            raise McpParamError(f"{tool_name} requires non-empty string argument '{key}'.{suffix}")
+        val = args[key]
+        if not isinstance(val, str) or not val.strip():
+            suffix = f" {hint}" if hint else ""
+            raise McpParamError(f"{tool_name} argument '{key}' must be a non-empty string.{suffix}")
+        return val
+
+    def _check_optional_str(self, tool_name: str, args: dict[str, Any], key: str) -> None:
+        if key in args and args[key] is not None and not isinstance(args[key], str):
+            raise McpParamError(f"{tool_name} argument '{key}' must be a string.")
+
+    def _check_optional_bool(self, tool_name: str, args: dict[str, Any], key: str) -> None:
+        if key in args and args[key] is not None and not isinstance(args[key], bool):
+            raise McpParamError(f"{tool_name} argument '{key}' must be a boolean.")
+
+    def _check_optional_int(self, tool_name: str, args: dict[str, Any], key: str) -> None:
+        if key in args and args[key] is not None and not _is_int(args[key]):
+            raise McpParamError(f"{tool_name} argument '{key}' must be an integer.")
+
+    def _check_optional_enum(
+        self, tool_name: str, args: dict[str, Any], key: str, allowed: tuple[str, ...]
+    ) -> None:
+        if key in args and args[key] is not None:
+            val = args[key]
+            if not isinstance(val, str) or val not in allowed:
+                raise McpParamError(
+                    f"{tool_name} argument '{key}' must be one of {list(allowed)}."
+                )
+
+    def _check_optional_str_list(self, tool_name: str, args: dict[str, Any], key: str) -> None:
+        if key in args and args[key] is not None:
+            val = args[key]
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise McpParamError(f"{tool_name} argument '{key}' must be an array of strings.")
+
+    def validate_tool_call(self, tool_name: Any, raw_args: Any) -> tuple[str, dict[str, Any]]:
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise McpParamError("tools/call requires a non-empty string 'name'.")
+        if raw_args is None:
+            args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            raise McpParamError("tools/call 'arguments' must be a JSON object.")
+
+        if tool_name in {"dsh_run", "dsh_spawn"}:
+            self._require_non_empty_str(tool_name, args, "task")
+            self._check_optional_enum(tool_name, args, "agent_mode", AGENT_MODES)
+            self._check_optional_enum(tool_name, args, "reasoning_effort", REASONING_EFFORTS)
+            self._check_optional_enum(tool_name, args, "mode", VALID_MODES)
+            self._check_optional_enum(tool_name, args, "role", VALID_ROLES)
+            self._check_optional_str(tool_name, args, "cwd")
+            self._check_optional_str_list(tool_name, args, "add_dirs")
+            self._check_optional_str(tool_name, args, "session_id")
+            self._check_optional_str(tool_name, args, "label")
+            if tool_name == "dsh_run":
+                self._check_optional_int(tool_name, args, "timeout_sec")
+                self._check_optional_int(tool_name, args, "max_final_chars")
+            return tool_name, args
+
+        if tool_name == "dsh_wait":
+            task_ids = args.get("task_ids")
+            if (
+                not isinstance(task_ids, list)
+                or not task_ids
+                or not all(isinstance(x, str) and x.strip() for x in task_ids)
+            ):
+                raise McpParamError(
+                    "dsh_wait requires 'task_ids' to be a non-empty array of task_id strings. "
+                    "Call dsh_manage(action='list') to inspect active task IDs."
+                )
+            self._check_optional_bool(tool_name, args, "wait_all")
+            self._check_optional_int(tool_name, args, "timeout_sec")
+            self._check_optional_int(tool_name, args, "max_final_chars")
+            return tool_name, args
+
+        if tool_name == "dsh_approve":
+            self._require_non_empty_str(
+                tool_name, args, "task_id", "Call dsh_manage(action='list') to inspect active tasks."
+            )
+            self._require_non_empty_str(
+                tool_name, args, "request_id", "Check the pending request_id from needs_approval output."
+            )
+            self._require_non_empty_str(tool_name, args, "decision")
+            self._check_optional_enum(tool_name, args, "decision", ("allow", "reject", "cancel"))
+            self._check_optional_bool(tool_name, args, "wait")
+            self._check_optional_int(tool_name, args, "timeout_sec")
+            return tool_name, args
+
+        if tool_name == "dsh_answer":
+            self._require_non_empty_str(
+                tool_name, args, "task_id", "Call dsh_manage(action='list') to inspect active tasks."
+            )
+            self._require_non_empty_str(
+                tool_name, args, "request_id", "Check the pending request_id from needs_input output."
+            )
+            if "answers" in args and args["answers"] is not None:
+                answers = args["answers"]
+                if not isinstance(answers, list) or not all(isinstance(x, dict) for x in answers):
+                    raise McpParamError("dsh_answer argument 'answers' must be an array of objects.")
+            self._check_optional_bool(tool_name, args, "cancelled")
+            self._check_optional_bool(tool_name, args, "wait")
+            self._check_optional_int(tool_name, args, "timeout_sec")
+            return tool_name, args
+
+        if tool_name == "dsh_manage":
+            action = self._require_non_empty_str(
+                tool_name, args, "action", f"Must be one of {list(MANAGE_ACTIONS)}."
+            )
+            self._check_optional_enum(tool_name, args, "action", MANAGE_ACTIONS)
+            if action in {"status", "cancel", "trace", "compact"}:
+                self._require_non_empty_str(
+                    tool_name,
+                    args,
+                    "task_id",
+                    f"dsh_manage(action='{action}') requires 'task_id'. Call dsh_manage(action='list') to inspect task IDs.",
+                )
+            else:
+                self._check_optional_str(tool_name, args, "task_id")
+            self._check_optional_enum(tool_name, args, "trace_mode", TRACE_MODES)
+            self._check_optional_int(tool_name, args, "limit")
+            self._check_optional_int(tool_name, args, "max_chars")
+            return tool_name, args
+
+        if tool_name == "dsh_changes":
+            self._require_non_empty_str(
+                tool_name, args, "task_id", "Call dsh_manage(action='list') to inspect task IDs."
+            )
+            self._check_optional_enum(tool_name, args, "detail", ("summary", "diff"))
+            self._check_optional_str(tool_name, args, "path")
+            self._check_optional_str(tool_name, args, "symbol")
+            self._check_optional_int(tool_name, args, "max_chars")
+            return tool_name, args
+
+        raise McpParamError(f"Unknown tool: {tool_name}. Call tools/list to inspect available tools.")
 
     def _server_metrics(self) -> dict[str, Any]:
         with self._metrics_lock:
@@ -2846,6 +3889,7 @@ class McpStdioServer:
             "max_queue_wait_ms": max_q,
             "poll_cooldown_sec": self.poll_cooldown_sec,
             "write_lock": self.manager.write_lock_status(),
+            "companion": self.manager.companion_status(),
             "recent_requests": recent,
         }
 
@@ -2862,7 +3906,7 @@ class McpStdioServer:
                     f"[dsh] 轮询冷却中（距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
                     f"仍有任务在后台运行 {json.dumps(running_ids)}，请直接调用阻塞式 "
                     "dsh_wait(task_ids=..., wait_all=true, timeout_sec=900) 等待完成，勿高频轮询。"
-                    "如需中止请使用 dsh_manage(action='cancel')。"
+                    "如需中止请使用 dsh_manage(action='cancel')；如需查看高信号事件轨迹可使用 dsh_manage(action='trace')。"
                 )
             self._last_running_list_poll_at = now
         return None
@@ -2888,21 +3932,23 @@ class McpStdioServer:
                 return (
                     f"[dsh] 轮询冷却中（task_id={task_id} 距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
                     "任务仍在后台运行，请直接调用阻塞式 dsh_wait(task_ids=[...], timeout_sec=900) 等待完成，勿高频轮询。"
+                    "如需查看最新高信号事件轨迹，请使用 dsh_manage(action='trace', task_id=...)."
                 )
             self._last_running_status_poll_at[task_id] = now
         return None
 
-    def _call_tool(
+    def call_tool(
         self,
         name: str,
         args: dict[str, Any],
         interrupt: threading.Event | None = None,
         progress_token: str | int | None = None,
+        emit_progress: Callable[[str | int, int, str], None] | None = None,
     ) -> tuple[str, bool]:
         on_progress: Callable[[int, str], None] | None = None
-        if progress_token is not None:
+        if progress_token is not None and emit_progress is not None:
             def _emit(step_count: int, message: str) -> None:
-                self._send_progress(progress_token, step_count, message)
+                emit_progress(progress_token, step_count, message)
             on_progress = _emit
 
         try:
@@ -3028,7 +4074,25 @@ class McpStdioServer:
                     return json.dumps({"cancelled": count}, ensure_ascii=False), False
                 if action == "metrics":
                     return json.dumps(self._server_metrics(), ensure_ascii=False, indent=2), False
-                return f"未知 manage action: {action}", True
+                if action == "trace":
+                    tid = str(args.get("task_id", ""))
+                    trace_mode = str(args.get("trace_mode") or "tail")
+                    limit = int(args.get("limit", DEFAULT_TRACE_LIMIT))
+                    max_chars = int(args.get("max_chars", DEFAULT_TRACE_MAX_CHARS))
+                    return (
+                        self.manager.get_trace(
+                            tid,
+                            trace_mode=trace_mode,
+                            limit=limit,
+                            max_chars=max_chars,
+                        ),
+                        False,
+                    )
+                if action == "compact":
+                    tid = str(args.get("task_id", ""))
+                    payload = self.manager.compact_task(tid)
+                    return json.dumps(payload, ensure_ascii=False, indent=2), False
+                return f"未知 manage action: {action}（支持 {list(MANAGE_ACTIONS)}）", True
 
             if name == "dsh_changes":
                 tid = str(args.get("task_id", ""))
@@ -3049,13 +4113,14 @@ class McpStdioServer:
         except Exception as exc:
             return f"工具 {name} 执行错误: {exc}", True
 
-    def _handle_tools_call(
+    def execute_tools_call(
         self,
-        req_id: str | int,
         params: dict[str, Any],
         pool_name: str,
         received_at: float,
-    ) -> None:
+        interrupt: threading.Event,
+        emit_progress: Callable[[str | int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
         started_at = time.monotonic()
         queue_wait_ms = max(0, int((started_at - received_at) * 1000))
         with self._metrics_lock:
@@ -3064,22 +4129,17 @@ class McpStdioServer:
             if queue_wait_ms > self._max_queue_wait_ms:
                 self._max_queue_wait_ms = queue_wait_ms
         try:
-            with self._requests_lock:
-                interrupt = self._requests[req_id]
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name:
-                with self._requests_lock:
-                    self._requests.pop(req_id, None)
-                self._send_error(req_id, -32602, "tools/call requires a non-empty tool name")
-                return
-            raw_args = params.get("arguments")
-            args = raw_args if isinstance(raw_args, dict) else {}
+            tool_name, args = self.validate_tool_call(params.get("name"), params.get("arguments"))
             meta = params.get("_meta")
             raw_token = meta.get("progressToken") if isinstance(meta, dict) else None
             progress_token = raw_token if isinstance(raw_token, (str, int)) else None
-            text, is_error = self._call_tool(tool_name, args, interrupt, progress_token)
-            with self._requests_lock:
-                self._requests.pop(req_id, None)
+            text, is_error = self.call_tool(
+                tool_name,
+                args,
+                interrupt=interrupt,
+                progress_token=progress_token,
+                emit_progress=emit_progress,
+            )
             finished_at = time.monotonic()
             with self._metrics_lock:
                 self._recent_requests.append({
@@ -3089,18 +4149,91 @@ class McpStdioServer:
                     "duration_ms": max(0, int((finished_at - started_at) * 1000)),
                     "is_error": is_error,
                 })
-            if interrupt.is_set():
-                return
-            self._send_result(
-                req_id,
-                {
-                    "content": [{"type": "text", "text": text}],
-                    "isError": is_error,
-                },
-            )
+            return {
+                "content": [{"type": "text", "text": text}],
+                "isError": is_error,
+            }
         finally:
             with self._metrics_lock:
                 self._active_by_pool[pool_name] = max(0, self._active_by_pool.get(pool_name, 1) - 1)
+
+    def shutdown(self) -> None:
+        with self._requests_lock:
+            for event in self._requests.values():
+                event.set()
+        self._wait_pool.shutdown(wait=False)
+        self._dispatch.shutdown(wait=False)
+        self._control.shutdown(wait=False)
+        self.manager.shutdown_all()
+
+
+class McpStdioServer:
+    """零依赖 JSON-RPC 2.0 stdio MCP 服务端。"""
+
+    def __init__(
+        self,
+        manager: DshSubagentManager,
+        *,
+        poll_cooldown_sec: float = MANAGE_POLL_COOLDOWN_SEC,
+        progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
+        handler: McpProtocolHandler | None = None,
+    ) -> None:
+        self.manager = manager
+        self.handler = handler or McpProtocolHandler(
+            manager,
+            poll_cooldown_sec=poll_cooldown_sec,
+            progress_interval_sec=progress_interval_sec,
+        )
+        self._stdout_lock = threading.Lock()
+
+    def _send(self, frame: dict[str, Any]) -> None:
+        raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._stdout_lock:
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+
+    def _send_result(self, req_id: str | int, result: Any) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _send_error(self, req_id: str | int, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def _send_progress(self, token: str | int, progress: int, message: str) -> None:
+        self._send({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress,
+                "message": message,
+            },
+        })
+
+    def _handle_tools_call(
+        self,
+        req_id: str | int,
+        params: dict[str, Any],
+        pool_name: str,
+        received_at: float,
+        interrupt: threading.Event,
+    ) -> None:
+        try:
+            result = self.handler.execute_tools_call(
+                params,
+                pool_name,
+                received_at,
+                interrupt,
+                emit_progress=self._send_progress,
+            )
+        except McpParamError as exc:
+            self.handler.unregister_request(req_id)
+            if not interrupt.is_set():
+                self._send_error(req_id, -32602, str(exc))
+            return
+        self.handler.unregister_request(req_id)
+        if interrupt.is_set():
+            return
+        self._send_result(req_id, result)
 
     def serve_forever(self) -> int:
         try:
@@ -3122,14 +4255,7 @@ class McpStdioServer:
                 req_id = frame.get("id")
                 method = frame.get("method")
                 if req_id is None:
-                    if method == "notifications/cancelled" and isinstance(frame.get("params"), dict):
-                        target = frame["params"].get("requestId")
-                        if isinstance(target, (str, int)):
-                            with self._requests_lock:
-                                event = self._requests.get(target)
-                                if event:
-                                    event.set()
-                            self.manager.notify_waiters()
+                    self.handler.handle_notification(frame)
                     continue
                 if not isinstance(method, str):
                     self._send_error(req_id, -32600, "Invalid Request: missing method")
@@ -3137,52 +4263,399 @@ class McpStdioServer:
 
                 params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
                 if method == "initialize":
-                    client_ver = params.get("protocolVersion")
-                    proto = (
-                        client_ver
-                        if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS
-                        else DEFAULT_PROTOCOL_VERSION
-                    )
-                    self._send_result(
-                        req_id,
-                        {
-                            "protocolVersion": proto,
-                            "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "dsh-subagent", "version": "0.2.0"},
-                        },
-                    )
+                    self._send_result(req_id, self.handler.handle_initialize(params))
                 elif method == "ping":
                     self._send_result(req_id, {})
                 elif method == "tools/list":
-                    self._send_result(req_id, {"tools": TOOL_DEFINITIONS})
+                    self._send_result(req_id, self.handler.handle_tools_list())
                 elif method == "tools/call":
-                    with self._requests_lock:
-                        if req_id in self._requests:
-                            self._send_error(req_id, -32600, "Duplicate request id")
-                            continue
-                        self._requests[req_id] = threading.Event()
-                    tool_name = str(params.get("name") or "")
-                    raw_args = params.get("arguments")
-                    args = raw_args if isinstance(raw_args, dict) else {}
-                    pool_name, pool = self._select_pool(tool_name, args)
+                    try:
+                        tool_name, args = self.handler.validate_tool_call(
+                            params.get("name"), params.get("arguments")
+                        )
+                    except McpParamError as exc:
+                        self._send_error(req_id, -32602, str(exc))
+                        continue
+                    interrupt = self.handler.register_request(req_id)
+                    if interrupt is None:
+                        self._send_error(req_id, -32600, "Duplicate request id")
+                        continue
+                    pool_name, pool = self.handler.select_pool(tool_name, args)
                     pool.submit(
                         self._handle_tools_call,
                         req_id,
                         params,
                         pool_name,
                         time.monotonic(),
+                        interrupt,
                     )
                 else:
                     self._send_error(req_id, -32601, f"Method not found: {method}")
         finally:
-            with self._requests_lock:
-                for event in self._requests.values():
-                    event.set()
-            self._wait_pool.shutdown(wait=False)
-            self._dispatch.shutdown(wait=False)
-            self._control.shutdown(wait=False)
-            self.manager.shutdown_all()
+            self.handler.shutdown()
         return 0
+
+
+class _McpThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], mcp_http: McpHttpServer) -> None:
+        self.mcp_http = mcp_http
+        super().__init__(server_address, handler_cls)
+
+
+class _McpHttpRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _McpThreadingHTTPServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+    def _send_json(self, status: int, payload: Any, extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def _check_auth(self) -> bool:
+        expected = self.server.mcp_http.token
+        auth = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not auth.startswith(prefix):
+            return False
+        provided = auth[len(prefix):].strip()
+        return hmac.compare_digest(provided, expected)
+
+    def _path_only(self) -> str:
+        return self.path.split("?", 1)[0]
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self._path_only()
+        if path == "/health":
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "server": "dsh-subagent",
+                    "transport": "http",
+                    "pid": os.getpid(),
+                    "write_lock": self.server.mcp_http.handler.manager.write_lock_status(),
+                },
+            )
+            return
+        if path == "/mcp":
+            if not self._check_auth():
+                self._send_json(
+                    401,
+                    {"error": "Unauthorized: valid Authorization: Bearer <token> header required."},
+                    {"WWW-Authenticate": "Bearer"},
+                )
+                return
+            self._send_empty(405, {"Allow": "POST"})
+            return
+        self._send_json(404, {"error": f"Not found: {path}"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self._path_only()
+        if path != "/mcp":
+            self._send_json(404, {"error": f"Not found: {path}"})
+            return
+        if not self._check_auth():
+            self._send_json(
+                401,
+                {"error": "Unauthorized: valid Authorization: Bearer <token> header required."},
+                {"WWW-Authenticate": "Bearer"},
+            )
+            return
+
+        content_len_raw = self.headers.get("Content-Length")
+        try:
+            content_len = int(content_len_raw) if content_len_raw is not None else 0
+        except ValueError:
+            self._send_json(
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Content-Length"}},
+            )
+            return
+        if content_len < 0 or content_len > 16 * 1024 * 1024:
+            self._send_json(
+                413,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}},
+            )
+            return
+        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+        try:
+            frame = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+            )
+            return
+        if not isinstance(frame, dict):
+            self._send_json(
+                400,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}},
+            )
+            return
+
+        handler = self.server.mcp_http.handler
+        req_id = frame.get("id")
+        method = frame.get("method")
+        if req_id is None:
+            handler.handle_notification(frame)
+            self._send_empty(202)
+            return
+        if not isinstance(method, str):
+            self._send_json(
+                200,
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request: missing method"}},
+            )
+            return
+
+        params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+        if method == "initialize":
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": handler.handle_initialize(params)})
+            return
+        if method == "ping":
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
+            return
+        if method == "tools/list":
+            self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": handler.handle_tools_list()})
+            return
+        if method != "tools/call":
+            self._send_json(
+                200,
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+            )
+            return
+
+        try:
+            tool_name, args = handler.validate_tool_call(params.get("name"), params.get("arguments"))
+        except McpParamError as exc:
+            self._send_json(
+                200,
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}},
+            )
+            return
+
+        accept_header = self.headers.get("Accept", "").lower()
+        accept_sse = "text/event-stream" in accept_header
+        is_long = handler.is_long_running_call(tool_name, args)
+        keepalive_sec = self.server.mcp_http.sse_keepalive_sec
+        delay_sec = self.server.mcp_http.sse_delay_sec
+
+        event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+        interrupt = threading.Event()
+        received_at = time.monotonic()
+        pool_name, pool = handler.select_pool(tool_name, args)
+
+        def _emit_progress(token: str | int, progress: int, message: str) -> None:
+            event_q.put((
+                "progress",
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": token,
+                        "progress": progress,
+                        "message": message,
+                    },
+                },
+            ))
+
+        def _run_call() -> None:
+            try:
+                res = handler.execute_tools_call(
+                    params,
+                    pool_name,
+                    received_at,
+                    interrupt,
+                    emit_progress=_emit_progress if accept_sse else None,
+                )
+                event_q.put(("done", {"jsonrpc": "2.0", "id": req_id, "result": res}))
+            except McpParamError as exc:
+                event_q.put(("done", {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}))
+            except Exception as exc:
+                event_q.put(("done", {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}))
+
+        pool.submit(_run_call)
+
+        if not accept_sse:
+            while True:
+                kind, payload = event_q.get()
+                if kind == "done":
+                    self._send_json(200, payload)
+                    return
+
+        buffered_progress: list[dict[str, Any]] = []
+        if not is_long and delay_sec > 0:
+            deadline = time.monotonic() + delay_sec
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    kind, payload = event_q.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if kind == "progress":
+                    buffered_progress.append(payload)
+                    continue
+                self._send_json(200, payload)
+                return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+            for prog in buffered_progress:
+                data = json.dumps(prog, ensure_ascii=False)
+                self.wfile.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
+                self.wfile.flush()
+            while True:
+                try:
+                    kind, payload = event_q.get(timeout=keepalive_sec)
+                except queue.Empty:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                data = json.dumps(payload, ensure_ascii=False)
+                self.wfile.write(f"event: message\ndata: {data}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                if kind == "done":
+                    return
+        except OSError:
+            interrupt.set()
+            handler.manager.notify_waiters()
+
+
+def _write_endpoint_file(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(raw)
+    except Exception:
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+class McpHttpServer:
+    """零依赖本地 Streamable HTTP + SSE Keep-Alive MCP 服务端。"""
+
+    def __init__(
+        self,
+        handler: McpProtocolHandler,
+        *,
+        host: str = DEFAULT_HTTP_HOST,
+        port: int = 0,
+        token: str | None = None,
+        endpoint_file: str | Path | None = None,
+        sse_keepalive_sec: float = DEFAULT_SSE_KEEPALIVE_SEC,
+        sse_delay_sec: float = DEFAULT_SSE_DELAY_SEC,
+    ) -> None:
+        self.handler = handler
+        self.host = host
+        self.token = token if token else secrets.token_urlsafe(32)
+        self.endpoint_file = Path(endpoint_file) if endpoint_file else None
+        self.sse_keepalive_sec = max(0.05, float(sse_keepalive_sec))
+        self.sse_delay_sec = max(0.0, float(sse_delay_sec))
+        self._httpd = _McpThreadingHTTPServer((host, int(port)), _McpHttpRequestHandler, self)
+        self._closed = False
+        self._wrote_endpoint = False
+
+    @property
+    def port(self) -> int:
+        return int(self._httpd.server_address[1])
+
+    @property
+    def url(self) -> str:
+        display_host = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        return f"http://{display_host}:{self.port}/mcp"
+
+    def write_endpoint_file(self) -> None:
+        if self.endpoint_file is None:
+            return
+        payload = {
+            "url": self.url,
+            "token": self.token,
+            "pid": os.getpid(),
+            "transport": "http",
+        }
+        _write_endpoint_file(self.endpoint_file, payload)
+        self._wrote_endpoint = True
+
+    def _remove_endpoint_file(self) -> None:
+        if not self._wrote_endpoint or self.endpoint_file is None:
+            return
+        try:
+            data = json.loads(self.endpoint_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("pid") == os.getpid():
+                self.endpoint_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        except json.JSONDecodeError:
+            pass
+        self._wrote_endpoint = False
+
+    def serve_forever(self) -> int:
+        self.write_endpoint_file()
+        if self.endpoint_file is not None:
+            _log_diag(f"HTTP MCP server listening on {self.url} (endpoint file: {self.endpoint_file})")
+        else:
+            _log_diag(
+                f"HTTP MCP server listening on {self.url} "
+                + json.dumps({"url": self.url, "token": self.token, "pid": os.getpid(), "transport": "http"})
+            )
+        try:
+            self._httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.close()
+        return 0
+
+    def shutdown(self) -> None:
+        if not self._closed:
+            self._httpd.shutdown()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._httpd.server_close()
+        except OSError:
+            pass
+        self._remove_endpoint_file()
+        self.handler.shutdown()
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -3218,6 +4691,50 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=PROGRESS_INTERVAL_SEC,
         help="dsh_run/dsh_wait 推送 MCP notifications/progress 心跳的间隔秒数（默认 25）。",
     )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="传输协议（默认 stdio；可选本地 Streamable HTTP + SSE）。",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HTTP_HOST,
+        help="HTTP 模式监听地址（默认 127.0.0.1）。",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="HTTP 模式监听端口（默认 0，由操作系统自动分配）。",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="HTTP 模式 Bearer Token；省略时自动通过 secrets 生成安全随机令牌。",
+    )
+    parser.add_argument(
+        "--endpoint-file",
+        default=None,
+        help="HTTP 模式可选 endpoint JSON 文件路径（写入 url/token/pid/transport）。",
+    )
+    parser.add_argument(
+        "--sse-keepalive-sec",
+        type=float,
+        default=DEFAULT_SSE_KEEPALIVE_SEC,
+        help="HTTP SSE keep-alive 注释心跳间隔秒数（默认 15.0）。",
+    )
+    parser.add_argument(
+        "--sse-delay-sec",
+        type=float,
+        default=DEFAULT_SSE_DELAY_SEC,
+        help="非长耗时工具在客户端接受 SSE 时升级为流式响应前的等待秒数（默认 10.0）。",
+    )
+    parser.add_argument(
+        "--no-companion",
+        action="store_true",
+        help="禁用单进程多会话 companion 模式，强制使用标准每会话独立 sdk-preset 子进程。",
+    )
     return parser.parse_args(argv)
 
 
@@ -3228,10 +4745,21 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=Path(args.log_dir),
         dsh_bin=args.dsh_bin,
         idle_ttl=args.idle_ttl,
+        use_companion=not args.no_companion,
     )
     atexit.register(manager.shutdown_all)
 
+    handler = McpProtocolHandler(
+        manager,
+        poll_cooldown_sec=args.poll_cooldown,
+        progress_interval_sec=args.progress_interval,
+    )
+
+    active_http: McpHttpServer | None = None
+
     def _on_signal(_signum: int, _frame: Any) -> None:
+        if active_http is not None:
+            threading.Thread(target=active_http.shutdown, daemon=True).start()
         manager.shutdown_all()
         raise SystemExit(0)
 
@@ -3243,10 +4771,23 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):
                 pass
 
+    if args.transport == "http":
+        active_http = McpHttpServer(
+            handler,
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            endpoint_file=args.endpoint_file,
+            sse_keepalive_sec=args.sse_keepalive_sec,
+            sse_delay_sec=args.sse_delay_sec,
+        )
+        return active_http.serve_forever()
+
     server = McpStdioServer(
         manager,
         poll_cooldown_sec=args.poll_cooldown,
         progress_interval_sec=args.progress_interval,
+        handler=handler,
     )
     return server.serve_forever()
 

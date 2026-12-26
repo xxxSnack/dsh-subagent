@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 if __package__:
     from . import mcp_server
@@ -27,15 +29,18 @@ MOCK_SDK_DSH_CODE = r'''#!/usr/bin/env python3
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 STATE_FILE = os.environ.get("MOCK_DSH_STATE_FILE")
+STDOUT_LOCK = threading.Lock()
 
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    with STDOUT_LOCK:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 def read_frame():
@@ -67,9 +72,24 @@ def save_persisted(sid, val):
     p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
+def append_event_record(key, val):
+    if not STATE_FILE:
+        return
+    p = Path(STATE_FILE)
+    data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    lst = data.setdefault(key, [])
+    lst.append(val)
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
 initialized_info = None
 sessions = {}
 resumed_sessions = set()
+cancel_events = {}
+state_lock = threading.Lock()
+is_companion_patch = any(a.endswith("all_presets.yml") for a in sys.argv[1:])
+companion_enabled = os.environ.get("MOCK_DSH_COMPANION") == "1" and is_companion_patch
+companion_fail = os.environ.get("MOCK_DSH_COMPANION_FAIL") == "1" and is_companion_patch
 
 # 将收到的命令行与关键环境变量记录到 state 以便断言
 argv_record = sys.argv[1:]
@@ -87,6 +107,9 @@ while True:
     params = frame.get("params") or {}
 
     if method == "initialize":
+        if companion_fail:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "companion boot failed"}})
+            continue
         initialized_info = {
             "pid": os.getpid(),
             "params": params,
@@ -94,27 +117,140 @@ while True:
             "DSH_PERMISSION_MODE": perm_mode,
             "DSH_SUBAGENT_ACTIVE": recursion_flag,
         }
+        result = {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.0.1"}}
+        if companion_enabled:
+            result = {
+                "serverInfo": {"name": "dsh-companion", "version": "1.0.0"},
+                "capabilities": {
+                    "multiSession": True,
+                    "sessionCancel": True,
+                    "sessionClose": True,
+                    "perSessionPreset": True,
+                    "perSessionEffort": True,
+                    "perSessionCwd": True,
+                },
+            }
         send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.0.1"}},
+            "result": result,
         })
     elif method == "session/resume":
         sid = params["sessionId"]
         resumed_sessions.add(sid)
         prev = load_persisted(sid) or "none"
-        sessions[sid] = {"history": [prev]}
+        with state_lock:
+            sessions[sid] = {
+                "history": [prev],
+                "agentPreset": params.get("agentPreset"),
+                "reasoningEffort": params.get("reasoningEffort"),
+                "permissionMode": params.get("permissionMode"),
+                "cwd": params.get("cwd"),
+            }
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/cancel":
+        sid = params["sessionId"]
+        with state_lock:
+            ev = cancel_events.get(sid)
+        cancelled = False
+        if ev is not None:
+            ev.set()
+            cancelled = True
+        append_event_record("__cancelled_sessions__", sid)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"cancelled": cancelled}})
+    elif method == "session/close":
+        sid = params["sessionId"]
+        with state_lock:
+            ev = cancel_events.pop(sid, None)
+            if ev is not None:
+                ev.set()
+            existed = sessions.pop(sid, None) is not None
+        append_event_record("__closed_sessions__", sid)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"closed": existed}})
+    elif method == "session/query":
+        sid = params["sessionId"]
+        text = params["contentBlocks"][0]["text"]
+        if os.environ.get("MOCK_DSH_REJECT_COMPACT") == "1":
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "session/query not supported"}})
+        else:
+            sess = sessions.setdefault(sid, {"history": []})
+            sess["compacted"] = sess.get("compacted", 0) + 1
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "compaction/start", "data": {"command": text}}},
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"compacted": True, "command": text, "count": sess["compacted"]}})
     elif method == "session/prompt":
         sid = params["sessionId"]
         text = params["contentBlocks"][0]["text"]
-        sess = sessions.setdefault(sid, {"history": []})
-        sess["last_prompt"] = text
-        sess["history"].append(text)
+        with state_lock:
+            sess = sessions.setdefault(sid, {"history": []})
+            sess["last_prompt"] = text
+            sess["history"].append(text)
+            if "agentPreset" in params:
+                sess["agentPreset"] = params.get("agentPreset")
+            if "reasoningEffort" in params:
+                sess["reasoningEffort"] = params.get("reasoningEffort")
+            if "permissionMode" in params:
+                sess["permissionMode"] = params.get("permissionMode")
+            if "cwd" in params:
+                sess["cwd"] = params.get("cwd")
         save_persisted(sid, text)
         send({"jsonrpc": "2.0", "id": req_id, "result": {"messageId": "msg-1"}})
     elif method == "session/wait":
         sid = params["sessionId"]
+        if companion_enabled:
+            def _run_companion_wait(w_req_id, w_sid):
+                ev = threading.Event()
+                with state_lock:
+                    cancel_events[w_sid] = ev
+                    sess = dict(sessions[w_sid])
+                prompt = sess["last_prompt"]
+                try:
+                    if prompt.startswith("SLOW:"):
+                        delay = float(prompt.split(":", 1)[1])
+                        ev.wait(timeout=delay)
+                    if ev.is_set():
+                        send({"jsonrpc": "2.0", "id": w_req_id, "result": {"cancelled": True}})
+                        return
+                    info = {
+                        "pid": os.getpid(),
+                        "agentPreset": sess.get("agentPreset"),
+                        "reasoningEffort": sess.get("reasoningEffort"),
+                        "permissionMode": sess.get("permissionMode"),
+                        "cwd": sess.get("cwd"),
+                        "prompt": prompt,
+                        "argv": argv_record,
+                    }
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session.event",
+                        "params": {"sessionId": w_sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 1}}},
+                    })
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session.event",
+                        "params": {
+                            "sessionId": w_sid,
+                            "event": {
+                                "type": "assistant/message",
+                                "data": {
+                                    "usage": {"totalTokens": 42},
+                                    "message": {"content": [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}]},
+                                },
+                            },
+                        },
+                    })
+                    send({"jsonrpc": "2.0", "id": w_req_id, "result": {}})
+                finally:
+                    with state_lock:
+                        if cancel_events.get(w_sid) is ev:
+                            cancel_events.pop(w_sid, None)
+
+            threading.Thread(target=_run_companion_wait, args=(req_id, sid), daemon=True).start()
+            continue
+
         sess = sessions[sid]
         prompt = sess["last_prompt"]
 
@@ -1529,6 +1665,547 @@ class McpServerTests(unittest.TestCase):
                         pipe.close()
                     except OSError:
                         pass
+
+    def test_initialize_instructions_present(self) -> None:
+        env = os.environ.copy()
+        env["MOCK_DSH_STATE_FILE"] = str(self.state_file)
+        client = _McpClient(
+            dsh_bin=str(self.mock_dsh),
+            log_dir=self.log_dir,
+            extra_env=env,
+        )
+        try:
+            init = client.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+            instructions = init["result"].get("instructions", "")
+            self.assertIsInstance(instructions, str)
+            for term in (
+                "minimal",
+                "standard",
+                "ptc",
+                "reasoning_effort",
+                "dsh_wait",
+                "dsh_changes",
+                "dsh_approve",
+                "dsh_answer",
+                "trace",
+                "compact",
+            ):
+                self.assertIn(term, instructions)
+            client.notify("notifications/initialized")
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_manage_trace_tail_outline_budget_and_bypasses_cooldown(self) -> None:
+        client = self._new_client(extra_args=["--poll-cooldown", "60"])
+        try:
+            # 1) Active running task: trace bypasses poll cooldown while status is throttled
+            spawn_rep, err = client.call_tool("dsh_spawn", {"task": "SLOW:0.8", "mode": "read-only"})
+            self.assertFalse(err, spawn_rep)
+            slow_tid = _parse_header(spawn_rep)[0]["task_id"]
+
+            st1, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": slow_tid})
+            self.assertIn(f"task_id={slow_tid}", st1)
+            st2, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": slow_tid})
+            self.assertIn("轮询冷却中", st2)
+
+            tr_run1, err_tr1 = client.call_tool("dsh_manage", {"action": "trace", "task_id": slow_tid})
+            tr_run2, err_tr2 = client.call_tool("dsh_manage", {"action": "trace", "task_id": slow_tid})
+            self.assertFalse(err_tr1, tr_run1)
+            self.assertFalse(err_tr2, tr_run2)
+            self.assertEqual(json.loads(tr_run1)["task_id"], slow_tid)
+            self.assertNotIn("轮询冷却中", tr_run2)
+
+            client.call_tool("dsh_wait", {"task_ids": [slow_tid], "timeout_sec": 30})
+
+            # 2) Completed rich task: tail, limit, max_chars budget, outline, no raw blobs
+            rep, err = client.call_tool("dsh_run", {"task": "RICH_TELEMETRY_AND_PATCH"})
+            self.assertFalse(err, rep)
+            meta, _ = _parse_header(rep)
+            rich_tid = meta["task_id"]
+
+            tail_raw, err_t = client.call_tool(
+                "dsh_manage",
+                {"action": "trace", "task_id": rich_tid, "trace_mode": "tail", "limit": 4},
+            )
+            self.assertFalse(err_t, tail_raw)
+            tail = json.loads(tail_raw)
+            self.assertEqual(tail["task_id"], rich_tid)
+            self.assertEqual(tail["mode"], "tail")
+            self.assertGreater(tail["total_events"], 0)
+            self.assertGreater(tail["matched_events"], 4)
+            self.assertEqual(tail["returned"], 4)
+            self.assertEqual(tail["remaining"], tail["matched_events"] - 4)
+            self.assertTrue(tail["truncated"])
+            self.assertEqual(len(tail["events"]), 4)
+            self.assertEqual(tail["events"][-1]["type"], "assistant/message")
+
+            # Small max_chars strictly bounds output
+            budget_raw, err_b = client.call_tool(
+                "dsh_manage",
+                {"action": "trace", "task_id": rich_tid, "trace_mode": "tail", "limit": 50, "max_chars": 250},
+            )
+            self.assertFalse(err_b, budget_raw)
+            budget = json.loads(budget_raw)
+            self.assertTrue(budget["truncated"])
+            self.assertLess(budget["returned"], budget["matched_events"])
+            self.assertGreaterEqual(budget["returned"], 1)
+
+            # Outline skips non-error tool/result but keeps error tool/result and step/tool_call
+            outline_raw, err_o = client.call_tool(
+                "dsh_manage",
+                {"action": "trace", "task_id": rich_tid, "trace_mode": "outline", "limit": 50},
+            )
+            self.assertFalse(err_o, outline_raw)
+            outline = json.loads(outline_raw)
+            self.assertEqual(outline["mode"], "outline")
+            tool_results = [e for e in outline["events"] if e["type"] == "tool/result"]
+            self.assertTrue(tool_results)
+            self.assertTrue(all(e["is_error"] for e in tool_results))
+            self.assertTrue(any(e["type"] == "step/start" for e in outline["events"]))
+            self.assertTrue(any(e["type"] == "tool/call" for e in outline["events"]))
+
+            # Also verify reasoning is stripped and large tool outputs are strictly truncated
+            insp_rep, err_i = client.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only"})
+            self.assertFalse(err_i, insp_rep)
+            insp_tid = _parse_header(insp_rep)[0]["task_id"]
+            insp_trace, err_it = client.call_tool("dsh_manage", {"action": "trace", "task_id": insp_tid})
+            self.assertFalse(err_it, insp_trace)
+            self.assertNotIn("INTERNAL_COT_", insp_trace)
+            self.assertLess(len(insp_trace), 2000)
+            insp_data = json.loads(insp_trace)
+            insp_res = [e for e in insp_data["events"] if e["type"] == "tool/result"]
+            self.assertEqual(len(insp_res), 1)
+            self.assertLessEqual(len(insp_res[0]["summary"]), 240)
+            self.assertTrue(insp_res[0]["summary"].endswith("..."))
+
+            # Archived task trace remains readable after session resume rotates task_id
+            follow_rep, err_f = client.call_tool(
+                "dsh_run", {"task": "AFTER_RICH", "session_id": meta["session_id"]}
+            )
+            self.assertFalse(err_f, follow_rep)
+            arch_raw, err_a = client.call_tool(
+                "dsh_manage", {"action": "trace", "task_id": rich_tid, "limit": 5}
+            )
+            self.assertFalse(err_a, arch_raw)
+            self.assertEqual(json.loads(arch_raw)["task_id"], rich_tid)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_manage_compact_via_session_query(self) -> None:
+        client = self._new_client()
+        try:
+            rep, err = client.call_tool("dsh_run", {"task": "INITIAL_TURN", "mode": "read-only"})
+            self.assertFalse(err, rep)
+            meta, _ = _parse_header(rep)
+            tid1 = meta["task_id"]
+
+            # Idle/completed worker supports /compact via session/query
+            cmp_raw, err_c = client.call_tool("dsh_manage", {"action": "compact", "task_id": tid1})
+            self.assertFalse(err_c, cmp_raw)
+            cmp_data = json.loads(cmp_raw)
+            self.assertEqual(cmp_data["command"], "/compact")
+            self.assertEqual(cmp_data["status"], "ok")
+            self.assertTrue(cmp_data["result"]["compacted"])
+
+            # Archived task after resuming same session fails with actionable guidance
+            rep2, err2 = client.call_tool("dsh_run", {"task": "SECOND_TURN", "session_id": meta["session_id"]})
+            self.assertFalse(err2, rep2)
+            arch_msg, arch_err = client.call_tool("dsh_manage", {"action": "compact", "task_id": tid1})
+            self.assertTrue(arch_err)
+            self.assertIn("session_id=", arch_msg)
+
+            # Running task fails with actionable guidance
+            sp, err_sp = client.call_tool("dsh_spawn", {"task": "SLOW:0.8", "mode": "read-only"})
+            self.assertFalse(err_sp, sp)
+            run_tid = _parse_header(sp)[0]["task_id"]
+            run_msg, run_err = client.call_tool("dsh_manage", {"action": "compact", "task_id": run_tid})
+            self.assertTrue(run_err)
+            self.assertIn("dsh_wait", run_msg)
+            client.call_tool("dsh_manage", {"action": "cancel", "task_id": run_tid})
+
+            # Needs-approval task fails with actionable guidance
+            apr, err_apr = client.call_tool("dsh_run", {"task": "TRIGGER_APPROVAL"})
+            self.assertFalse(err_apr, apr)
+            apr_tid = _parse_header(apr)[0]["task_id"]
+            apr_msg, apr_err = client.call_tool("dsh_manage", {"action": "compact", "task_id": apr_tid})
+            self.assertTrue(apr_err)
+            self.assertIn("dsh_approve", apr_msg)
+            client.call_tool("dsh_manage", {"action": "cancel", "task_id": apr_tid})
+        finally:
+            self.assertEqual(client.close(), 0)
+
+        # Runtime rejecting session/query gives clear actionable error
+        client2 = self._new_client(extra_env={"MOCK_DSH_REJECT_COMPACT": "1"})
+        try:
+            rep, err = client2.call_tool("dsh_run", {"task": "HELLO", "mode": "read-only"})
+            self.assertFalse(err, rep)
+            tid = _parse_header(rep)[0]["task_id"]
+            msg, is_err = client2.call_tool("dsh_manage", {"action": "compact", "task_id": tid})
+            self.assertTrue(is_err)
+            self.assertIn("session/query", msg)
+        finally:
+            self.assertEqual(client2.close(), 0)
+
+    def test_typed_param_validation_and_actionable_errors(self) -> None:
+        client = self._new_client()
+        try:
+            # Protocol-level -32602 validation errors
+            bad_calls = [
+                {"name": "dsh_run", "arguments": {}},
+                {"name": "dsh_run", "arguments": {"task": "ok", "agent_mode": "turbo"}},
+                {"name": "dsh_run", "arguments": {"task": "ok", "timeout_sec": "60"}},
+                {"name": "dsh_run", "arguments": {"task": "ok", "max_final_chars": True}},
+                {"name": "dsh_run", "arguments": "not-an-object"},
+                {"name": "dsh_wait", "arguments": {"task_ids": []}},
+                {"name": "dsh_wait", "arguments": {"task_ids": ["t1"], "wait_all": "yes"}},
+                {"name": "dsh_manage", "arguments": {"action": "status"}},
+                {"name": "dsh_manage", "arguments": {"action": "trace"}},
+                {"name": "dsh_manage", "arguments": {"action": "compact"}},
+                {"name": "dsh_manage", "arguments": {"action": "trace", "task_id": "t1", "trace_mode": "bogus"}},
+                {"name": "dsh_manage", "arguments": {"action": "unknown_action"}},
+                {"name": "no_such_tool", "arguments": {}},
+            ]
+            for params in bad_calls:
+                resp = client.request("tools/call", params)
+                self.assertIn("error", resp, f"Expected -32602 error for {params}, got {resp}")
+                self.assertEqual(resp["error"]["code"], -32602, f"Wrong error code for {params}: {resp}")
+
+            # Business errors remain isError=True with concrete next steps
+            msg, is_err = client.call_tool("dsh_manage", {"action": "status", "task_id": "tsk-missing"})
+            self.assertTrue(is_err)
+            self.assertIn("dsh_manage(action='list')", msg)
+
+            msg, is_err = client.call_tool("dsh_run", {"task": "X", "session_id": "bad-session-id"})
+            self.assertTrue(is_err)
+            self.assertIn("省略 session_id", msg)
+
+            # PTC mid-session mode switch gives actionable error
+            ptc_rep, ptc_err = client.call_tool(
+                "dsh_run", {"task": "PTC_1", "agent_mode": "ptc", "mode": "read-only"}
+            )
+            self.assertFalse(ptc_err, ptc_rep)
+            ptc_sid = _parse_header(ptc_rep)[0]["session_id"]
+            sw_msg, sw_err = client.call_tool(
+                "dsh_run", {"task": "PTC_2", "session_id": ptc_sid, "mode": "workspace-write"}
+            )
+            self.assertTrue(sw_err)
+            self.assertIn("read-only", sw_msg)
+            self.assertIn("session_id", sw_msg)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_http_transport_auth_endpoint_file_and_sse_streaming(self) -> None:
+        endpoint_file = self.tmp_path / "dsh_endpoint.json"
+        env = os.environ.copy()
+        env["MOCK_DSH_STATE_FILE"] = str(self.state_file)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                str(MCP_SERVER),
+                "--transport",
+                "http",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--endpoint-file",
+                str(endpoint_file),
+                "--sse-keepalive-sec",
+                "0.12",
+                "--sse-delay-sec",
+                "0.5",
+                "--progress-interval",
+                "0.1",
+                "--dsh-bin",
+                str(self.mock_dsh),
+                "--log-dir",
+                str(self.log_dir),
+                "--repo-root",
+                str(REPO_ROOT),
+            ],
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while not endpoint_file.exists():
+                if proc.poll() is not None:
+                    stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                    raise AssertionError(f"HTTP server exited early rc={proc.returncode}; stderr={stderr}")
+                self.assertLess(time.monotonic(), deadline, "Timed out waiting for endpoint file")
+                time.sleep(0.05)
+
+            ep = json.loads(endpoint_file.read_text(encoding="utf-8"))
+            self.assertEqual(ep["transport"], "http")
+            self.assertEqual(ep["pid"], proc.pid)
+            self.assertTrue(ep["token"])
+            parsed = urlparse(ep["url"])
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port
+            assert port is not None
+            token = ep["token"]
+
+            def _http_req(
+                method: str,
+                path: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+                timeout: float = 10.0,
+            ) -> tuple[int, dict[str, str], bytes]:
+                conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    return resp.status, hdrs, data
+                finally:
+                    conn.close()
+
+            # 1) /health loopback check
+            st, _, data = _http_req("GET", "/health")
+            self.assertEqual(st, 200)
+            health = json.loads(data.decode("utf-8"))
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["transport"], "http")
+
+            # 2) Bearer auth enforcement on /mcp
+            init_body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}},
+            }).encode("utf-8")
+            st, _, _ = _http_req("POST", "/mcp", init_body, {"Content-Type": "application/json"})
+            self.assertEqual(st, 401)
+            st, _, _ = _http_req(
+                "POST", "/mcp", init_body,
+                {"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+            )
+            self.assertEqual(st, 401)
+
+            auth_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            }
+
+            # 3) Malformed JSON -> 400 -32700
+            st, _, data = _http_req("POST", "/mcp", b"{bad json", auth_headers)
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(data.decode("utf-8"))["error"]["code"], -32700)
+
+            # 4) Initialize returns instructions
+            st, hdrs, data = _http_req("POST", "/mcp", init_body, auth_headers)
+            self.assertEqual(st, 200)
+            self.assertIn("application/json", hdrs.get("content-type", ""))
+            init_resp = json.loads(data.decode("utf-8"))
+            self.assertIn("instructions", init_resp["result"])
+            self.assertIn("compact", init_resp["result"]["instructions"])
+
+            # 5) Notification returns 202 Accepted
+            notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+            st, _, _ = _http_req("POST", "/mcp", notif, auth_headers)
+            self.assertEqual(st, 202)
+
+            # 6) tools/call invalid params -> -32602
+            bad_call = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "dsh_manage", "arguments": {"action": "trace"}},
+            }).encode("utf-8")
+            st, _, data = _http_req("POST", "/mcp", bad_call, auth_headers)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data.decode("utf-8"))["error"]["code"], -32602)
+
+            # 7) Fast tool with Accept: text/event-stream stays JSON when below sse-delay-sec
+            fast_call = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "dsh_manage", "arguments": {"action": "metrics"}},
+            }).encode("utf-8")
+            st, hdrs, data = _http_req(
+                "POST", "/mcp", fast_call,
+                {**auth_headers, "Accept": "application/json, text/event-stream"},
+            )
+            self.assertEqual(st, 200)
+            self.assertIn("application/json", hdrs.get("content-type", ""))
+            self.assertIn("write_lock", json.loads(data.decode("utf-8"))["result"]["content"][0]["text"])
+
+            # 8) Long-running tool with Accept: text/event-stream streams SSE keep-alive + progress + final response
+            run_call = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "dsh_run",
+                    "arguments": {"task": "SLOW:0.5", "mode": "read-only"},
+                    "_meta": {"progressToken": "http-prog-1"},
+                },
+            }).encode("utf-8")
+            st, hdrs, data = _http_req(
+                "POST", "/mcp", run_call,
+                {**auth_headers, "Accept": "text/event-stream"},
+                timeout=15.0,
+            )
+            self.assertEqual(st, 200)
+            self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+            text = data.decode("utf-8")
+            self.assertIn(": keep-alive", text)
+            sse_messages = [
+                json.loads(line[len("data: "):])
+                for line in text.splitlines()
+                if line.startswith("data: ")
+            ]
+            prog_msgs = [m for m in sse_messages if m.get("method") == "notifications/progress"]
+            self.assertGreaterEqual(len(prog_msgs), 1)
+            self.assertEqual(prog_msgs[0]["params"]["progressToken"], "http-prog-1")
+            final_msgs = [m for m in sse_messages if m.get("id") == 4]
+            self.assertEqual(len(final_msgs), 1)
+            self.assertFalse(final_msgs[0]["result"]["isError"])
+            self.assertIn("ECHO(fresh):SLOW:0.5", final_msgs[0]["result"]["content"][0]["text"])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+    def test_companion_multiplexes_concurrent_sessions_and_isolates_cancel(self) -> None:
+        client = self._new_client(extra_env={"MOCK_DSH_COMPANION": "1"})
+        try:
+            # Spawn 3 concurrent sessions with different agent_mode, reasoning_effort, and cwd
+            cwd_alt = self.tmp_path / "alt_cwd"
+            cwd_alt.mkdir(parents=True, exist_ok=True)
+            s1, err1 = client.call_tool("dsh_spawn", {
+                "task": "SLOW:0.4",
+                "agent_mode": "minimal",
+                "reasoning_effort": "low",
+                "mode": "read-only",
+            })
+            s2, err2 = client.call_tool("dsh_spawn", {
+                "task": "SLOW:0.4",
+                "agent_mode": "standard",
+                "reasoning_effort": "max",
+                "mode": "read-only",
+                "cwd": str(cwd_alt),
+            })
+            s3, err3 = client.call_tool("dsh_spawn", {
+                "task": "SLOW:0.4",
+                "agent_mode": "ptc",
+                "reasoning_effort": "low",
+                "mode": "read-only",
+            })
+            self.assertFalse(err1, s1)
+            self.assertFalse(err2, s2)
+            self.assertFalse(err3, s3)
+            m1, m2, m3 = _parse_header(s1)[0], _parse_header(s2)[0], _parse_header(s3)[0]
+
+            # Check metrics reports active companion host with 3 sessions
+            metrics_raw, err_m = client.call_tool("dsh_manage", {"action": "metrics"})
+            self.assertFalse(err_m, metrics_raw)
+            metrics = json.loads(metrics_raw)
+            self.assertTrue(metrics["companion"]["active"])
+            self.assertEqual(metrics["companion"]["active_sessions"], 3)
+            host_pid = metrics["companion"]["pid"]
+            self.assertIsInstance(host_pid, int)
+
+            waited, err_w = client.call_tool(
+                "dsh_wait",
+                {"task_ids": [m1["task_id"], m2["task_id"], m3["task_id"]], "wait_all": True, "timeout_sec": 30},
+            )
+            self.assertFalse(err_w, waited)
+            blocks, pending = _parse_wait_blocks(waited)
+            self.assertEqual(pending, [])
+            self.assertEqual(len(blocks), 3)
+
+            payloads = [json.loads(_parse_header(b)[1]) for b in blocks]
+            # All 3 concurrent sessions ran in the exact SAME single dsh process PID!
+            self.assertEqual(len({p["pid"] for p in payloads}), 1)
+            self.assertEqual(payloads[0]["agentPreset"], "minimal")
+            self.assertEqual(payloads[0]["reasoningEffort"], "low")
+            self.assertEqual(payloads[1]["agentPreset"], "standard")
+            self.assertEqual(payloads[1]["reasoningEffort"], "max")
+            self.assertEqual(Path(payloads[1]["cwd"]).resolve(), cwd_alt.resolve())
+            self.assertEqual(payloads[2]["agentPreset"], "ptc")
+            self.assertEqual(payloads[2]["reasoningEffort"], "low")
+
+            # Each session wrote its own isolated .jsonl and .report.md
+            logs = [_parse_header(b)[0]["log"] for b in blocks]
+            reports = [_parse_header(b)[0]["report"] for b in blocks]
+            self.assertEqual(len(set(logs)), 3)
+            self.assertEqual(len(set(reports)), 3)
+            for lp, rp in zip(logs, reports):
+                self.assertTrue(Path(lp).exists())
+                self.assertTrue(Path(rp).exists())
+
+            # Cancel one running task while a sibling concurrent task keeps running & completes!
+            c_kill, err_k = client.call_tool("dsh_spawn", {"task": "SLOW:10.0", "mode": "read-only"})
+            c_keep, err_kp = client.call_tool("dsh_spawn", {"task": "SLOW:0.35", "mode": "read-only"})
+            self.assertFalse(err_k, c_kill)
+            self.assertFalse(err_kp, c_keep)
+            mk, mkp = _parse_header(c_kill)[0], _parse_header(c_keep)[0]
+
+            cancelled_rep, err_cn = client.call_tool("dsh_manage", {"action": "cancel", "task_id": mk["task_id"]})
+            self.assertFalse(err_cn, cancelled_rep)
+            self.assertEqual(_parse_header(cancelled_rep)[0]["status"], "cancelled")
+
+            keep_waited, err_kw = client.call_tool("dsh_wait", {"task_ids": [mkp["task_id"]], "timeout_sec": 30})
+            self.assertFalse(err_kw, keep_waited)
+            keep_blocks, keep_pending = _parse_wait_blocks(keep_waited)
+            self.assertEqual(keep_pending, [])
+            self.assertEqual(len(keep_blocks), 1)
+            km, kb = _parse_header(keep_blocks[0])
+            self.assertEqual(km["status"], "completed")
+            self.assertEqual(json.loads(kb)["pid"], payloads[0]["pid"])
+
+            # Verify session/cancel and session/close were actually sent for the cancelled session
+            persisted = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertIn(mk["session_id"], persisted.get("__cancelled_sessions__", []))
+            self.assertIn(mk["session_id"], persisted.get("__closed_sessions__", []))
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_companion_automatic_fallback_and_no_companion_flag(self) -> None:
+        # 1) Automatic fallback when companion init fails
+        client_fail = self._new_client(extra_env={"MOCK_DSH_COMPANION_FAIL": "1"})
+        try:
+            rep, err = client_fail.call_tool("dsh_run", {"task": "AFTER_FALLBACK", "mode": "read-only"})
+            self.assertFalse(err, rep)
+            self.assertIn("ECHO(fresh):AFTER_FALLBACK", rep)
+            metrics = json.loads(client_fail.call_tool("dsh_manage", {"action": "metrics"})[0])
+            self.assertFalse(metrics["companion"]["active"])
+            self.assertIsNotNone(metrics["companion"]["fallback_reason"])
+        finally:
+            self.assertEqual(client_fail.close(), 0)
+
+        # 2) Explicit --no-companion disables companion even when backend supports it
+        client_off = self._new_client(
+            extra_env={"MOCK_DSH_COMPANION": "1"},
+            extra_args=["--no-companion"],
+        )
+        try:
+            rep, err = client_off.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only"})
+            self.assertFalse(err, rep)
+            metrics = json.loads(client_off.call_tool("dsh_manage", {"action": "metrics"})[0])
+            self.assertFalse(metrics["companion"]["enabled"])
+            self.assertFalse(metrics["companion"]["active"])
+            payload = json.loads(_parse_header(rep)[1])
+            self.assertFalse(any(a.endswith("all_presets.yml") for a in payload["argv"]))
+        finally:
+            self.assertEqual(client_off.close(), 0)
 
 
 if __name__ == "__main__":
