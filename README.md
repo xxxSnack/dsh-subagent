@@ -1,6 +1,6 @@
 # dsh-subagent
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-yellow.svg)](LICENSE)
 [![CI](https://github.com/xxxSnack/dsh-subagent/actions/workflows/ci.yml/badge.svg)](https://github.com/xxxSnack/dsh-subagent/actions/workflows/ci.yml)
 
 **零外部依赖的 [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) 无头原生 MCP 子代理服务端。**
@@ -204,4 +204,4 @@ python -m unittest discover -s . -p "test_*.py" -v
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
