@@ -1,0 +1,3255 @@
+#!/usr/bin/env python3
+"""《魔法人生》DeepSeek Harness (`dsh`) 原生 MCP 子代理服务端（仅依赖 Python 标准库）。
+
+通过常驻或按需托管 `dsh --profile sdk-preset`（JSON-RPC stdio）子进程，为 Antigravity 与 Codex
+提供接近原生子代理的 MCP 工具：
+- `dsh_run`：同步派发（或复用会话）并阻塞至完成或触发交互中断；
+- `dsh_spawn` / `dsh_wait`：异步并发扇出多个只读 worker（或 1 写 + N 只读）并阻塞等待结果；
+- `dsh_approve` / `dsh_answer`：原地放行权限审批（`approval/request`）或回答提问（`user-question/ask`）并继续运行；
+- `dsh_manage`：查询、取消运行中的 worker 或查看队列与写锁指标（运行期查询启用冷却防轮询）；
+- `dsh_changes`：旁路提取单个任务改动的文件、GDScript/Python 符号摘要与按符号过滤的局部 diff。
+
+核心保障：
+- 严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间仅允许并发派发 `read-only` 任务；
+- 上下文隔离与零干涉：不干涉 `dsh` 原生执行流程；完整事件流落盘 `.jsonl`、最终正文另存 `.report.md`，
+  MCP 返回体仅含紧凑元数据（含 Token 细分与读写进度）和自然语言最终汇报。
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import difflib
+from collections import deque
+from collections.abc import Callable
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = Path.cwd().resolve()
+TASKS_ROOT_DIR = _THIS_DIR / "logs"
+DEFAULT_LOG_DIR = _THIS_DIR / "logs"
+
+
+def _detect_git_root(path: Path) -> Path | None:
+    """Detect the Git repository top-level for a given working directory."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=path,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        text = out.decode("utf-8", errors="replace").strip()
+        if text:
+            p = Path(text).resolve()
+            if p.is_dir():
+                return p
+    except Exception:
+        pass
+    return None
+
+
+def resolve_dsh_argv(explicit: str | None = None) -> list[str]:
+    """解析 `dsh` 可执行命令；Windows 下优先选择 `.cmd/.exe/.bat` 而非无后缀 POSIX 脚本。"""
+    if explicit:
+        lower = explicit.lower()
+        if lower.endswith(".ps1"):
+            return [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                explicit,
+            ]
+        if lower.endswith(".py"):
+            return [sys.executable, explicit]
+        return [explicit]
+
+    candidates = ("dsh.cmd", "dsh.exe", "dsh.bat", "dsh") if os.name == "nt" else ("dsh",)
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            if found.lower().endswith(".ps1"):
+                return [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    found,
+                ]
+            return [found]
+
+    raise FileNotFoundError(
+        "未找到 dsh 可执行文件。请先确认 PATH 中已安装 DeepSeek Harness (`dsh`)，"
+        "或通过 --dsh-bin 指定路径。"
+    )
+
+
+_DSH_LAUNCH_CACHE_LOCK = threading.Lock()
+_DSH_LAUNCH_CACHE: tuple[str, list[str], dict[str, str]] | None = None
+
+
+def _unwrap_dsh_cmd(cmd_path: str) -> tuple[list[str], dict[str, str]] | None:
+    """在 Windows 下识别标准 Electron dsh.cmd 包装脚本，直接启动目标可执行文件以省去 cmd.exe 层。"""
+    if os.name != "nt" or not cmd_path.lower().endswith(".cmd"):
+        return None
+    p = Path(cmd_path)
+    if not p.is_file():
+        return None
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if "ELECTRON_RUN_AS_NODE=1" not in text:
+        return None
+    match = re.search(
+        r'"%~dp0([^"]+DeepSeek Harness\.exe)"\s+(--expose-internals)\s+"%~dp0([^"]+cli\.js)"',
+        text,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    base_dir = p.resolve().parent
+    exe_path = (base_dir / match.group(1)).resolve()
+    cli_path = (base_dir / match.group(3)).resolve()
+    if not exe_path.is_file() or not cli_path.exists():
+        return None
+    return [str(exe_path), match.group(2), str(cli_path)], {"ELECTRON_RUN_AS_NODE": "1"}
+
+
+def _prepare_dsh_command(explicit: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """解析并缓存 dsh 启动命令与附加环境变量，自动对标准 dsh.cmd 去壳。"""
+    global _DSH_LAUNCH_CACHE
+    if explicit:
+        argv = resolve_dsh_argv(explicit)
+        if len(argv) == 1:
+            unwrapped = _unwrap_dsh_cmd(argv[0])
+            if unwrapped is not None:
+                return unwrapped
+        return argv, {}
+
+    path_env = os.environ.get("PATH", "")
+    with _DSH_LAUNCH_CACHE_LOCK:
+        if _DSH_LAUNCH_CACHE is not None and _DSH_LAUNCH_CACHE[0] == path_env:
+            return list(_DSH_LAUNCH_CACHE[1]), dict(_DSH_LAUNCH_CACHE[2])
+
+    argv = resolve_dsh_argv(None)
+    extra_env: dict[str, str] = {}
+    if len(argv) == 1:
+        unwrapped = _unwrap_dsh_cmd(argv[0])
+        if unwrapped is not None:
+            argv, extra_env = unwrapped
+
+    with _DSH_LAUNCH_CACHE_LOCK:
+        _DSH_LAUNCH_CACHE = (path_env, list(argv), dict(extra_env))
+    return argv, extra_env
+
+
+def _ensure_log_dir(log_dir: Path) -> None:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    # 若日志目录位于 .agents/tasks 下，确保 .gdignore 存在，避免 Godot 扫描。
+    try:
+        log_dir.resolve().relative_to(TASKS_ROOT_DIR.resolve())
+    except ValueError:
+        return
+    gdignore = TASKS_ROOT_DIR / ".gdignore"
+    if not gdignore.exists():
+        gdignore.write_text("", encoding="utf-8")
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+PATCH_CORE = _THIS_DIR / "opencode_go_flash_max.yml"
+PATCH_SDK = _THIS_DIR / "sdk_subagent.yml"
+
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+VALID_MODES = ("read-only", "workspace-write", "danger-full-access")
+WRITE_MODES = frozenset({"workspace-write", "danger-full-access"})
+AGENT_MODES = ("minimal", "standard", "ptc")
+AGENT_MODE_SCHEMA = {
+    "type": "string",
+    "enum": list(AGENT_MODES),
+    "description": (
+        "运行模式（默认 minimal）："
+        "minimal=日常纯编码/定位修Bug/本地仓库主力；"
+        "standard=需查文档/用Skills/网络搜索；"
+        "ptc=特种批处理（仅50+文件批量改造、大日志过滤聚合时使用，中途禁止切换权限）。续跑沿用原模式。"
+    ),
+}
+REASONING_EFFORTS = ("low", "medium", "high", "max")
+DEFAULT_REASONING_EFFORT = "low"
+REASONING_EFFORT_SCHEMA = {
+    "type": "string",
+    "enum": list(REASONING_EFFORTS),
+    "description": (
+        "思考等级（新任务默认 low）："
+        "low=80%日常编码/修明确Bug/PTC批处理；"
+        "max=陌生仓库深度排查/跨模块追踪/查资料（摸清调用链后可同 session_id 续跑切回 low 落地）。"
+    ),
+}
+VALID_ROLES = ("recon", "implement", "verify")
+READ_ONLY_ROLES = frozenset({"recon", "verify"})
+ROLE_DEFAULT_MODE: dict[str, str] = {
+    "recon": "danger-full-access",
+    "implement": "danger-full-access",
+    "verify": "danger-full-access",
+}
+
+
+def _needs_write_lock(mode: str, role: str | None) -> bool:
+    """判断任务是否需要占用全局单写互斥锁：显式 read-only 或只读角色 recon/verify 均允许并发。"""
+    if mode not in WRITE_MODES:
+        return False
+    if role in READ_ONLY_ROLES:
+        return False
+    return True
+ROLE_REPORT_SUFFIX: dict[str, str] = {
+    "recon": (
+        "\n\n[Language & Reporting] Think, respond, and write any intermediate docs strictly in English; "
+        "do not use Chinese except in code comments or user-facing documentation intended for human readers. "
+        "Report concisely like an engineer briefing an architect, with repo-relative path:line citations for every key finding; do not paste full source files."
+    ),
+    "implement": (
+        "\n\n[Language & Reporting] Think, respond, and write any intermediate docs strictly in English; "
+        "do not use Chinese except in code comments or user-facing documentation intended for human readers. "
+        "Concisely summarize: (1) core changes and public API impact; (2) verification/test results; (3) remaining risks or blockers."
+    ),
+    "verify": (
+        "\n\n[Language & Reporting] Think, respond, and write any intermediate docs strictly in English; "
+        "do not use Chinese except in code comments or user-facing documentation intended for human readers. "
+        "Report exact pass/fail counts and duration per command, group failures by root cause with exact path:line, and do not paste raw logs."
+    ),
+}
+READ_TOOL_NAMES = frozenset(
+    {"read", "read_file", "grep", "glob", "list_dir", "find_by_name", "view_file"}
+)
+WRITE_TOOL_NAMES = frozenset(
+    {
+        "apply_patch",
+        "write",
+        "write_file",
+        "edit",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
+MAX_TOOL_INPUT_CACHE = 200
+MAX_STDERR_TAIL = 200
+MAX_WARM_WORKERS = 4
+MAX_SESSIONS_PER_WORKER = 16
+LOG_BUFFER_BYTES = 65536
+LOG_FLUSH_INTERVAL_SEC = 1.0
+CLEANUP_INTERVAL_SEC = 60.0
+MIN_WAIT_SEC = 180
+MAX_CACHED_RESULTS = 128
+RESULT_TTL = 3600.0
+MANAGE_POLL_COOLDOWN_SEC = 120.0
+PROGRESS_INTERVAL_SEC = 25.0
+MAX_DIFF_BYTES_PER_TASK = 512 * 1024
+ANTI_RECURSION_ENV = "DSH_SUBAGENT_ACTIVE"
+
+
+def _log_diag(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[dsh-mcp] {msg}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def _format_path_for_repo(path: Path, repo_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extract_usage_details(usage: Any, stream: Any) -> dict[str, int] | None:
+    candidates: list[dict[str, Any]] = []
+    if isinstance(usage, dict):
+        candidates.append(usage)
+    elif isinstance(stream, list):
+        for chunk in reversed(stream):
+            if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+                candidates.append(chunk["usage"])
+                break
+    for item in candidates:
+        out: dict[str, int] = {}
+        inp = item.get("inputTokens")
+        cache_read = item.get("cacheReadTokens")
+        output = item.get("outputTokens")
+        reasoning = item.get("reasoningTokens")
+        total = item.get("totalTokens")
+        if _is_int(inp):
+            out["input"] = inp
+        if _is_int(cache_read):
+            out["cache_read"] = cache_read
+        if _is_int(output):
+            out["output"] = output
+        if _is_int(reasoning):
+            out["reasoning"] = reasoning
+        if _is_int(total):
+            out["total"] = total
+        elif out:
+            out["total"] = sum(out.values())
+        if "input" in out or "cache_read" in out:
+            out["context"] = out.get("input", 0) + out.get("cache_read", 0)
+        if out:
+            return out
+    return None
+
+
+def _extract_usage_tokens(usage: Any, stream: Any) -> int | None:
+    details = _extract_usage_details(usage, stream)
+    return details.get("total") if details else None
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _normalize_repo_path(raw: str, repo_root: Path, cwd: Path) -> str:
+    cleaned = raw.strip().strip('"').strip("'")
+    if not cleaned:
+        return ""
+    p = Path(cleaned)
+    if not p.is_absolute():
+        p = cwd / p
+    try:
+        return p.resolve(strict=False).relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return cleaned.replace("\\", "/")
+
+
+_GD_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*class_name\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("class", re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("signal", re.compile(r"^\s*signal\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("const", re.compile(r"^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("enum", re.compile(r"^\s*enum\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (
+        "var",
+        re.compile(
+            r"^\s*(?:@export(?:_[a-z_]+)?(?:\([^)]*\))?\s+|@onready\s+)*(?:static\s+)?var\s+([A-Za-z_][A-Za-z0-9_]*)"
+        ),
+    ),
+    ("func", re.compile(r"^\s*(?:static\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)")),
+)
+
+_PY_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    ("func", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")),
+)
+
+_PERSISTENCE_HINTS = ("to_data", "from_data", "game_state", "save", "schema")
+
+
+def _match_symbol_name(path: str, line: str) -> str | None:
+    lower = path.lower()
+    if lower.endswith(".gd"):
+        patterns = _GD_SYMBOL_PATTERNS
+    elif lower.endswith(".py"):
+        patterns = _PY_SYMBOL_PATTERNS
+    else:
+        return None
+    for _, pat in patterns:
+        m = pat.match(line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _extract_symbols_from_diff(
+    path: str, diff_text: str
+) -> tuple[list[str], list[str], list[str]]:
+    added_syms: set[str] = set()
+    removed_syms: set[str] = set()
+    context_syms: set[str] = set()
+    current_enclosing: str | None = None
+
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("@@"):
+            ctx = raw_line[2:].strip()
+            if "@@" in ctx:
+                ctx = ctx.split("@@", 1)[1].strip()
+            sym = _match_symbol_name(path, ctx)
+            current_enclosing = sym
+            if sym:
+                context_syms.add(sym)
+            continue
+        if raw_line.startswith("+++") or raw_line.startswith("---"):
+            continue
+        if raw_line.startswith("+"):
+            content = raw_line[1:]
+            sym = _match_symbol_name(path, content)
+            if sym:
+                added_syms.add(sym)
+                current_enclosing = sym
+            elif current_enclosing and content.strip():
+                context_syms.add(current_enclosing)
+        elif raw_line.startswith("-"):
+            content = raw_line[1:]
+            sym = _match_symbol_name(path, content)
+            if sym:
+                removed_syms.add(sym)
+            elif current_enclosing and content.strip():
+                context_syms.add(current_enclosing)
+        else:
+            content = raw_line[1:] if raw_line.startswith(" ") else raw_line
+            sym = _match_symbol_name(path, content)
+            if sym:
+                current_enclosing = sym
+
+    both = added_syms & removed_syms
+    only_added = sorted(added_syms - both)
+    only_removed = sorted(removed_syms - both)
+    modified = sorted((both | context_syms) - set(only_added) - set(only_removed))
+    return only_added, modified, only_removed
+
+
+def _extract_symbol_diff(diff_text: str, symbol: str) -> str:
+    pattern = re.compile(rf"\b{re.escape(symbol)}\b")
+    lines = diff_text.splitlines()
+    if not lines:
+        return ""
+
+    # 若含 @@ 块，按块过滤；否则按符号定义段过滤（适用于整文件新增）
+    if any(ln.startswith("@@") for ln in lines):
+        header_lines: list[str] = []
+        blocks: list[list[str]] = []
+        current: list[str] = []
+        for ln in lines:
+            if ln.startswith("@@"):
+                if current:
+                    blocks.append(current)
+                current = [ln]
+            elif current:
+                current.append(ln)
+            else:
+                header_lines.append(ln)
+        if current:
+            blocks.append(current)
+        matched = [blk for blk in blocks if any(pattern.search(x) for x in blk)]
+        if not matched:
+            return ""
+        out_lines = [*header_lines]
+        for blk in matched:
+            out_lines.extend(blk)
+        return "\n".join(out_lines)
+
+    # 无 @@ 块（如 Add File）：按顶层 func/def/class 分段匹配
+    matched_sections: list[str] = []
+    section: list[str] = []
+    for ln in lines:
+        body = ln[1:] if ln.startswith(("+", "-", " ")) else ln
+        is_decl = bool(
+            re.match(r"^(?:static\s+)?func\s+|^(?:async\s+)?def\s+|^class(?:_name)?\s+", body)
+        )
+        if is_decl and section:
+            if any(pattern.search(x) for x in section):
+                matched_sections.append("\n".join(section))
+            section = [ln]
+        else:
+            section.append(ln)
+    if section and any(pattern.search(x) for x in section):
+        matched_sections.append("\n".join(section))
+    return "\n...\n".join(matched_sections)
+
+
+def _parse_apply_patch(patch_text: str, repo_root: Path, cwd: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    buf: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current, buf
+        if current is None:
+            return
+        added = sum(1 for ln in buf if ln.startswith("+") and not ln.startswith("+++"))
+        removed = sum(1 for ln in buf if ln.startswith("-") and not ln.startswith("---"))
+        current["added"] = added
+        current["removed"] = removed
+        current["diff"] = "\n".join(buf)
+        records.append(current)
+        current = None
+        buf = []
+
+    for ln in patch_text.splitlines():
+        if ln.startswith("*** Begin Patch"):
+            continue
+        if ln.startswith("*** End Patch"):
+            _flush()
+            break
+        if ln.startswith("*** Add File: "):
+            _flush()
+            path = _normalize_repo_path(ln[len("*** Add File: "):], repo_root, cwd)
+            current = {"path": path, "action": "added"}
+            buf = [f"+++ {path}"]
+        elif ln.startswith("*** Update File: "):
+            _flush()
+            path = _normalize_repo_path(ln[len("*** Update File: "):], repo_root, cwd)
+            current = {"path": path, "action": "modified"}
+            buf = [f"--- {path}", f"+++ {path}"]
+        elif ln.startswith("*** Delete File: "):
+            _flush()
+            path = _normalize_repo_path(ln[len("*** Delete File: "):], repo_root, cwd)
+            current = {"path": path, "action": "deleted"}
+            buf = [f"--- {path}"]
+        elif ln.startswith("*** Move to: ") and current is not None:
+            new_path = _normalize_repo_path(ln[len("*** Move to: "):], repo_root, cwd)
+            if new_path:
+                current["path"] = new_path
+                buf.append(f"+++ {new_path}")
+        elif current is not None:
+            buf.append(ln)
+    _flush()
+    return records
+
+
+def _parse_write_tool_call(
+    tool_name: str, raw_args: Any, repo_root: Path, cwd: Path
+) -> list[dict[str, Any]]:
+    args = _parse_tool_args(raw_args)
+    if not args:
+        return []
+    if tool_name == "apply_patch":
+        patch_text = args.get("input") or args.get("patch") or ""
+        if isinstance(patch_text, str) and patch_text.strip():
+            return _parse_apply_patch(patch_text, repo_root, cwd)
+        return []
+    raw_path = (
+        args.get("file_path")
+        or args.get("path")
+        or args.get("Path")
+        or args.get("TargetFile")
+        or ""
+    )
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return []
+    path = _normalize_repo_path(raw_path, repo_root, cwd)
+    if tool_name in {"write", "write_file"}:
+        content = args.get("content") or args.get("Content") or ""
+        text = content if isinstance(content, str) else ""
+        diff_lines = [f"+++ {path}"] + [f"+{ln}" for ln in text.splitlines()]
+        return [
+            {
+                "path": path,
+                "action": "added",
+                "added": len(text.splitlines()),
+                "removed": 0,
+                "diff": "\n".join(diff_lines),
+            }
+        ]
+    old_str = args.get("old_string") or args.get("old_text") or args.get("Target") or ""
+    new_str = args.get("new_string") or args.get("new_text") or args.get("Replacement") or ""
+    old_lines = old_str.splitlines() if isinstance(old_str, str) else []
+    new_lines = new_str.splitlines() if isinstance(new_str, str) else []
+    diff_lines = (
+        [f"--- {path}", f"+++ {path}", "@@ edit @@"]
+        + [f"-{ln}" for ln in old_lines]
+        + [f"+{ln}" for ln in new_lines]
+    )
+    return [
+        {
+            "path": path,
+            "action": "modified",
+            "added": len(new_lines),
+            "removed": len(old_lines),
+            "diff": "\n".join(diff_lines),
+        }
+    ]
+
+
+@dataclass
+class FileChangeRecord:
+    path: str
+    action: str  # "added" | "modified" | "deleted"
+    added: int = 0
+    removed: int = 0
+    diffs: list[str] = field(default_factory=list)
+    _cached_summary: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+
+    def invalidate_cache(self) -> None:
+        self._cached_summary = None
+
+    def to_summary(self) -> dict[str, Any]:
+        if self._cached_summary is None:
+            combined = "\n".join(self.diffs)
+            sym_add, sym_mod, sym_rem = _extract_symbols_from_diff(self.path, combined)
+            self._cached_summary = {
+                "path": self.path,
+                "action": self.action,
+                "added": self.added,
+                "removed": self.removed,
+                "symbols_added": sym_add,
+                "symbols_modified": sym_mod,
+                "symbols_removed": sym_rem,
+            }
+        return dict(self._cached_summary)
+
+
+@dataclass(frozen=True)
+class WorkspaceState:
+    """轻量 Git 工作区基线：仅记录任务开始/结束时 dirty 或 untracked 的文件，避免全盘读写。"""
+
+    root: Path
+    head: str | None
+    dirty_files: dict[str, tuple[int, int, bytes | None]]
+
+
+def _git_head_rev(root: Path) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        rev = out.decode("utf-8", errors="replace").strip()
+        return rev or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_show_blob(root: Path, rev: str, rel_path: str) -> bytes | None:
+    try:
+        data = subprocess.check_output(
+            ["git", "show", f"{rev}:{rel_path}"],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if len(data) > MAX_DIFF_BYTES_PER_TASK or b"\0" in data:
+            return None
+        return data
+    except (OSError, subprocess.SubprocessError):
+        return b""
+
+
+def _read_regular_text_file(
+    root: Path,
+    name: str,
+    local_dirs: dict[Path, bool],
+    remaining: int,
+) -> tuple[tuple[int, int, bytes | None] | None, int]:
+    path = root / name
+    try:
+        info = path.lstat()
+    except OSError:
+        return None, remaining
+    content: bytes | None = None
+    if path.parent not in local_dirs:
+        try:
+            local_dirs[path.parent] = path.parent.resolve().is_relative_to(root)
+        except OSError:
+            local_dirs[path.parent] = False
+    if (
+        info.st_size <= min(remaining, MAX_DIFF_BYTES_PER_TASK)
+        and stat.S_ISREG(info.st_mode)
+        and local_dirs[path.parent]
+    ):
+        try:
+            data = path.read_bytes()
+            if b"\0" not in data:
+                content = data
+                remaining -= len(data)
+        except OSError:
+            pass
+    return (info.st_mtime_ns, info.st_size, content), remaining
+
+
+def _workspace_state(root: Path) -> WorkspaceState | None:
+    """基于 `git status --porcelain=v1 -z` 采集增量基线，仅读取已修改/未跟踪文件。"""
+    resolved_root = root.resolve()
+    dirty: dict[str, tuple[int, int, bytes | None]] = {}
+    remaining = 16 * 1024 * 1024
+    local_dirs: dict[Path, bool] = {}
+    try:
+        raw_status = subprocess.check_output(
+            ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            cwd=resolved_root,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    head = _git_head_rev(resolved_root)
+    entries = raw_status.split(b"\0")
+    i = 0
+    while i < len(entries):
+        rec = entries[i]
+        i += 1
+        if not rec or len(rec) < 4:
+            continue
+        xy = rec[:2]
+        name = os.fsdecode(rec[3:])
+        # 重命名/复制在 -z 模式下紧跟一个原路径条目
+        if xy[:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
+            if i < len(entries):
+                old_name = os.fsdecode(entries[i])
+                i += 1
+                if old_name and old_name not in dirty:
+                    entry_val, remaining = _read_regular_text_file(resolved_root, old_name, local_dirs, remaining)
+                    if entry_val is not None:
+                        dirty[old_name] = entry_val
+        if not name:
+            continue
+        entry_val, remaining = _read_regular_text_file(resolved_root, name, local_dirs, remaining)
+        if entry_val is not None:
+            dirty[name] = entry_val
+    return WorkspaceState(root=resolved_root, head=head, dirty_files=dirty)
+
+
+def _workspace_delta(
+    before: WorkspaceState,
+    after: WorkspaceState,
+    *,
+    exclude_paths: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    candidates: set[str] = set(before.dirty_files.keys()) | set(after.dirty_files.keys())
+    if before.head and after.head and before.head != after.head:
+        try:
+            raw_diff = subprocess.check_output(
+                ["git", "diff", "--name-only", "-z", before.head, after.head],
+                cwd=after.root,
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            for item in raw_diff.split(b"\0"):
+                if item:
+                    candidates.add(os.fsdecode(item))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if exclude_paths:
+        candidates -= set(exclude_paths)
+
+    records: list[dict[str, Any]] = []
+    local_dirs: dict[Path, bool] = {}
+    remaining = 16 * 1024 * 1024
+
+    for path in sorted(candidates):
+        old_meta = before.dirty_files.get(path)
+        new_meta = after.dirty_files.get(path)
+        if old_meta is not None and new_meta is not None and old_meta == new_meta:
+            continue
+
+        # 解析变更前内容
+        existed_before: bool
+        if old_meta is not None:
+            existed_before = True
+            a: bytes | None = old_meta[2]
+        elif before.head is not None:
+            blob = _git_show_blob(before.root, before.head, path)
+            if blob == b"":
+                # 检查文件在 before.head 中是否确实存在（可能是空文件）
+                try:
+                    subprocess.check_output(
+                        ["git", "cat-file", "-e", f"{before.head}:{path}"],
+                        cwd=before.root,
+                        stdin=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                    existed_before = True
+                except (OSError, subprocess.SubprocessError):
+                    existed_before = False
+            else:
+                existed_before = True
+            a = blob
+        else:
+            existed_before = False
+            a = b""
+
+        # 解析变更后内容
+        existed_after: bool
+        if new_meta is not None:
+            existed_after = True
+            b: bytes | None = new_meta[2]
+        else:
+            disk_meta, remaining = _read_regular_text_file(after.root, path, local_dirs, remaining)
+            if disk_meta is not None:
+                existed_after = True
+                b = disk_meta[2]
+            else:
+                existed_after = False
+                b = b""
+
+        if not existed_before and not existed_after:
+            continue
+        if existed_before and existed_after and a is not None and b is not None and a == b:
+            continue
+
+        action = "added" if not existed_before else "deleted" if not existed_after else "modified"
+        item: dict[str, Any] = {"path": path, "action": action}
+        if a is not None and b is not None:
+            lines = list(
+                difflib.unified_diff(
+                    a.decode("utf-8", "replace").splitlines(keepends=True),
+                    b.decode("utf-8", "replace").splitlines(keepends=True),
+                    path,
+                    path,
+                )
+            )
+            item.update(
+                diff="".join(lines),
+                added=sum(x.startswith("+") for x in lines[2:]),
+                removed=sum(x.startswith("-") for x in lines[2:]),
+            )
+        records.append(item)
+    return records
+
+
+@dataclass(frozen=True)
+class TaskChanges:
+    task_id: str
+    files: tuple[dict[str, Any], ...]
+    diffs_by_path: tuple[tuple[str, str], ...]
+    truncated_diff: bool = False
+
+    def format_changes(
+        self,
+        *,
+        detail: str = "summary",
+        path_filter: str | None = None,
+        symbol: str | None = None,
+        max_chars: int = 12000,
+    ) -> str:
+        norm_filter = path_filter.replace("\\", "/").strip() if path_filter else None
+
+        def _matches_path(p: str) -> bool:
+            if not norm_filter:
+                return True
+            return p == norm_filter or norm_filter in p
+
+        if detail == "summary":
+            selected = [f for f in self.files if _matches_path(f["path"])]
+            persistence_touched = any(
+                any(h in f["path"].lower() for h in _PERSISTENCE_HINTS)
+                or any(
+                    any(h in s.lower() for h in _PERSISTENCE_HINTS)
+                    for s in (*f["symbols_added"], *f["symbols_modified"], *f["symbols_removed"])
+                )
+                for f in selected
+            )
+            public_api_touched = any(
+                any(
+                    not s.startswith("_")
+                    for s in (*f["symbols_added"], *f["symbols_modified"], *f["symbols_removed"])
+                )
+                for f in selected
+            )
+            payload = {
+                "task_id": self.task_id,
+                "file_count": len(selected),
+                "total_added": sum(int(f["added"]) for f in selected),
+                "total_removed": sum(int(f["removed"]) for f in selected),
+                "persistence_touched": persistence_touched,
+                "public_api_touched": public_api_touched,
+                "diff_truncated": self.truncated_diff,
+                "files": selected,
+            }
+            return json.dumps(payload, ensure_ascii=False, indent=2)
+
+        # detail == "diff"
+        parts: list[str] = []
+        for p, diff_text in self.diffs_by_path:
+            if not _matches_path(p):
+                continue
+            chunk = _extract_symbol_diff(diff_text, symbol) if symbol else diff_text
+            if chunk.strip():
+                parts.append(f"=== {p} ===\n{chunk}")
+        if not parts:
+            return json.dumps(
+                {
+                    "task_id": self.task_id,
+                    "matched": 0,
+                    "message": "未找到匹配的变更片段（可能是只读任务、未修改该路径/符号，或变更记录为空）。",
+                },
+                ensure_ascii=False,
+            )
+        combined = "\n\n".join(parts)
+        if max_chars > 0 and len(combined) > max_chars:
+            combined = (
+                combined[:max_chars]
+                + f"\n\n[truncated: 仅展示前 {max_chars} 字符，可传 path/symbol 缩小范围或调大 max_chars]"
+            )
+        return combined
+
+
+@dataclass
+class PendingInterrupt:
+    kind: str  # "approval" | "question"
+    request_id: str
+    rpc_id: str | int
+    session_id: str
+    tool_name: str | None = None
+    call_id: str | None = None
+    tool_input: dict[str, Any] | None = None
+    reason: str | None = None
+    questions: list[dict[str, Any]] | None = None
+
+
+@dataclass(frozen=True)
+class TaskReport:
+    """结果快照不持有 SDK 进程、工具输入或事件流。"""
+
+    session_id: str
+    mode: str
+    agent_mode: str
+    reasoning_effort: str
+    cwd: Path
+    add_dirs: tuple[str, ...]
+    status: str
+    header: str
+    body: str
+    log: str
+    report_path: str = ""
+    changes: TaskChanges | None = None
+
+    def format_report(self, max_final_chars: int = 0) -> str:
+        body = self.body
+        if self.status == "completed" and 0 < max_final_chars < len(body):
+            target = self.report_path or self.log
+            body = body[:max_final_chars] + (
+                f"\n\n[truncated: 仅展示前 {max_final_chars} 字符，完整结果见 {target}]"
+            )
+        return f"{self.header}\n---\n{body}"
+
+
+class DshSdkWorker:
+    """管理单个 `dsh --profile sdk-preset` 子进程与单会话状态机。"""
+
+    def __init__(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        resumed_from_disk: bool,
+        agent_mode: str,
+        reasoning_effort: str,
+        mode: str,
+        is_write_task: bool = True,
+        cwd: Path,
+        add_dirs: list[str],
+        label: str | None,
+        repo_root: Path,
+        log_dir: Path,
+        dsh_argv: list[str],
+        dsh_extra_env: dict[str, str] | None = None,
+        on_state_change: Callable[[], None] | None = None,
+    ) -> None:
+        self.task_id = task_id
+        self.session_id = session_id
+        self.resumed_from_disk = resumed_from_disk
+        self.mode = mode
+        self.is_write_task = is_write_task
+        self.agent_mode = agent_mode
+        self.reasoning_effort = reasoning_effort
+        self.cwd = cwd
+        self.add_dirs = list(add_dirs)
+        self.label = label
+        # Standalone global MCP mode: if cwd lies outside the default repo_root,
+        # scope git diff & path normalization to cwd's own repository root.
+        try:
+            cwd.resolve().relative_to(repo_root.resolve())
+            self.repo_root = repo_root
+        except ValueError:
+            self.repo_root = _detect_git_root(cwd) or cwd.resolve()
+        self.log_dir = log_dir
+        self.dsh_argv = list(dsh_argv)
+        self.dsh_extra_env = dict(dsh_extra_env or {})
+        self._on_state_change = on_state_change
+        self.sessions_served: int = 1
+        self._served_session_ids: set[str] = {session_id}
+
+        self.cond = threading.Condition()
+        self.status: str = "starting"
+        self.phase: str = "starting"
+        self.steps: int = 0
+        self.tool_calls: int = 0
+        self.read_calls: int = 0
+        self.write_calls: int = 0
+        self.read_file_counts: dict[str, int] = {}
+        self.current_tool: str | None = None
+        self.inflight_tools: dict[str, str] = {}
+        self.last_write_at: float | None = None
+        self._pending_writes: dict[str, list[dict[str, Any]]] = {}
+        self._file_changes: dict[str, FileChangeRecord] = {}
+        self._workspace_paths: set[str] = set()
+        self._diff_bytes: int = 0
+        self._diff_truncated: bool = False
+        self.total_tokens: int = 0
+        self.has_tokens: bool = False
+        self.uncached_input_tokens: int = 0
+        self.has_uncached_input: bool = False
+        self.cache_read_tokens: int = 0
+        self.has_cache_read: bool = False
+        self.output_tokens: int = 0
+        self.has_output: bool = False
+        self.reasoning_tokens: int = 0
+        self.has_reasoning: bool = False
+        self.peak_context_tokens: int = 0
+        self.compactions: int = 0
+        self.prunes: int = 0
+        self.last_assistant_text: str = ""
+        self.turn_reason: Any = None
+        self.error: str | None = None
+        self.pending_request: PendingInterrupt | None = None
+        self.stderr_lines: list[str] = []
+        self.tool_call_inputs: dict[str, dict[str, Any]] = {}
+        self.state_seq: int = 0
+        self.finished_at: float | None = None
+        self.started_at = self.last_event_at = time.monotonic()
+        self.closed: bool = False
+
+        _ensure_log_dir(self.log_dir)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.log_path = self.log_dir / f"{stamp}_{self.task_id}.jsonl"
+        self.report_path = self.log_dir / f"{stamp}_{self.task_id}.report.md"
+        self._report_written: bool = False
+        self.stderr_log_path = self.log_dir / f"{stamp}_{self.task_id}.stderr.log"
+        self._log_lock = threading.Lock()
+        self._log_fp = self.log_path.open("w", encoding="utf-8", newline="\n", buffering=LOG_BUFFER_BYTES)
+        self._last_log_flush_at = time.monotonic()
+
+        self._temp_patch_path: Path | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdin_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._pending_rpcs: dict[str, Future[Any]] = {}
+        self._rpc_counter = 0
+        self._turn_generation = 0
+        self._out_thread: threading.Thread | None = None
+        self._err_thread: threading.Thread | None = None
+
+    def start(self, init_timeout: float = 60.0) -> None:
+        cmd = [
+            *self.dsh_argv,
+            "--profile",
+            "sdk-preset",
+            "--patch",
+            str(PATCH_CORE),
+            "--patch",
+            str(PATCH_SDK),
+            "--patch",
+            str(_THIS_DIR / f"{self.agent_mode}.yml"),
+        ]
+        if self.add_dirs and self.mode == "workspace-write":
+            physical_dirs = [os.path.realpath(d) for d in self.add_dirs]
+            patch_lines = [
+                "- id: sandbox-policy",
+                "  name: \"@deepseek-ai/dsh-sandbox-policy\"",
+                "  config:",
+                "    mode: workspace-write",
+                f"    workspaceRoot: {json.dumps(os.path.realpath(str(self.cwd)), ensure_ascii=False)}",
+                "    additionalWritableRoots:",
+            ]
+            for d in physical_dirs:
+                patch_lines.append(f"      - {json.dumps(d, ensure_ascii=False)}")
+            fd, tmp_name = tempfile.mkstemp(prefix="dsh_add_dirs_", suffix=".yml")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            tmp_path.write_text("\n".join(patch_lines) + "\n", encoding="utf-8")
+            self._temp_patch_path = tmp_path
+            cmd.extend(["--patch", str(tmp_path)])
+
+        env = os.environ.copy()
+        if self.dsh_extra_env:
+            env.update(self.dsh_extra_env)
+        env["DSH_PERMISSION_MODE"] = self.mode
+        env[ANTI_RECURSION_ENV] = "1"
+
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(self.cwd),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            creationflags=creationflags,
+        )
+
+        self._out_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._err_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        self._out_thread.start()
+        self._err_thread.start()
+
+        try:
+            self._rpc_call(
+                "initialize",
+                {
+                    "cwd": str(self.cwd),
+                    "approvalRequests": True,
+                    "provider": "opencode-go",
+                    "model": "deepseek-v4.1-flash",
+                    "reasoningEffort": self.reasoning_effort,
+                    "capabilities": {"userQuestions": True},
+                },
+                timeout=init_timeout,
+            )
+            if self.resumed_from_disk:
+                resume_params: dict[str, Any] = {"sessionId": self.session_id}
+                if self.mode:
+                    resume_params["permissionMode"] = self.mode
+                self._rpc_call("session/resume", resume_params, timeout=init_timeout)
+        except Exception as exc:
+            self.close(graceful=False)
+            stderr_tail = "\n".join(self.stderr_lines[-10:])
+            detail = f"{exc}" + (f"\nstderr:\n{stderr_tail}" if stderr_tail else "")
+            raise RuntimeError(f"初始化 dsh --profile sdk-preset 失败: {detail}") from exc
+
+        with self.cond:
+            self.status = "idle"
+            self.phase = "idle"
+            self.state_seq += 1
+            self.cond.notify_all()
+
+    def _emit_state_change(self) -> None:
+        cb = self._on_state_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _flush_log(self) -> None:
+        with self._log_lock:
+            try:
+                if not self._log_fp.closed:
+                    self._log_fp.flush()
+                    self._last_log_flush_at = time.monotonic()
+            except OSError:
+                pass
+
+    def _rotate_log_file(self, task_id: str) -> None:
+        _ensure_log_dir(self.log_dir)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_log_path = self.log_dir / f"{stamp}_{task_id}.jsonl"
+        with self._log_lock:
+            old_fp = self._log_fp
+            try:
+                if not old_fp.closed:
+                    old_fp.flush()
+                    old_fp.close()
+            except OSError:
+                pass
+            self.log_path = new_log_path
+            self._log_fp = self.log_path.open(
+                "w", encoding="utf-8", newline="\n", buffering=LOG_BUFFER_BYTES
+            )
+            self._last_log_flush_at = time.monotonic()
+
+    def rebind_session(
+        self,
+        *,
+        task_id: str,
+        session_id: str,
+        resumed_from_disk: bool,
+        is_write_task: bool,
+        label: str | None,
+        init_timeout: float = 60.0,
+    ) -> None:
+        """将空闲中的现有 dsh 进程安全复用到新会话（或需 resume 的旧会话）。"""
+        if not self.is_alive():
+            raise RuntimeError("dsh worker 进程已退出，无法复用。")
+        need_resume = resumed_from_disk and session_id not in self._served_session_ids
+        if need_resume:
+            resume_params: dict[str, Any] = {"sessionId": session_id}
+            if self.mode:
+                resume_params["permissionMode"] = self.mode
+            self._rpc_call("session/resume", resume_params, timeout=init_timeout)
+        self._rotate_log_file(task_id)
+        with self.cond:
+            self.session_id = session_id
+            self.resumed_from_disk = resumed_from_disk
+            self.is_write_task = is_write_task
+            self.label = label
+            if session_id not in self._served_session_ids:
+                self._served_session_ids.add(session_id)
+                self.sessions_served += 1
+        self.prepare_turn(task_id)
+
+    def is_alive(self) -> bool:
+        return (
+            not self.closed
+            and self._proc is not None
+            and self._proc.poll() is None
+        )
+
+    def prepare_turn(self, task_id: str) -> None:
+        with self.cond:
+            if self.closed or not self.is_alive():
+                raise RuntimeError("dsh worker 进程已退出，无法继续执行。")
+            if self.status in {"running", "needs_approval", "needs_input", "starting"}:
+                raise RuntimeError(f"会话 {self.session_id} 当前状态为 {self.status}，无法并发派发新回合。")
+            self._turn_generation += 1
+            self.task_id = task_id
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.report_path = self.log_dir / f"{stamp}_{self.task_id}.report.md"
+            self._report_written = False
+            self.started_at = self.last_event_at = time.monotonic()
+            self.tool_call_inputs.clear()
+            self.status = "running"
+            self.phase = "thinking"
+            self.steps = 0
+            self.tool_calls = 0
+            self.read_calls = 0
+            self.write_calls = 0
+            self.read_file_counts.clear()
+            self.current_tool = None
+            self.inflight_tools.clear()
+            self.last_write_at = None
+            self._pending_writes.clear()
+            self._file_changes.clear()
+            self._workspace_paths.clear()
+            self._diff_bytes = 0
+            self._diff_truncated = False
+            self.total_tokens = 0
+            self.has_tokens = False
+            self.uncached_input_tokens = 0
+            self.has_uncached_input = False
+            self.cache_read_tokens = 0
+            self.has_cache_read = False
+            self.output_tokens = 0
+            self.has_output = False
+            self.reasoning_tokens = 0
+            self.has_reasoning = False
+            self.peak_context_tokens = 0
+            self.compactions = 0
+            self.prunes = 0
+            self.last_assistant_text = ""
+            self.turn_reason = None
+            self.error = None
+            self.pending_request = None
+            self.finished_at = None
+            self.state_seq += 1
+            self.cond.notify_all()
+
+    def _commit_write_records_locked(self, records: list[dict[str, Any]]) -> None:
+        if not records:
+            return
+        self.last_write_at = time.monotonic()
+        for item in records:
+            path = str(item.get("path") or "").strip()
+            if not path:
+                continue
+            action = str(item.get("action") or "modified")
+            added = int(item.get("added") or 0)
+            removed = int(item.get("removed") or 0)
+            diff_text = str(item.get("diff") or "")
+            rec = self._file_changes.get(path)
+            if rec is None:
+                rec = FileChangeRecord(path=path, action=action)
+                self._file_changes[path] = rec
+            elif action == "deleted":
+                rec.action = "deleted"
+            rec.added += added
+            rec.removed += removed
+            if diff_text:
+                encoded_len = len(diff_text.encode("utf-8", errors="ignore"))
+                if self._diff_bytes + encoded_len <= MAX_DIFF_BYTES_PER_TASK:
+                    rec.diffs.append(diff_text)
+                    self._diff_bytes += encoded_len
+                else:
+                    self._diff_truncated = True
+            rec.invalidate_cache()
+
+    def _flush_pending_writes_locked(self) -> None:
+        if not self._pending_writes:
+            return
+        for records in self._pending_writes.values():
+            self._commit_write_records_locked(records)
+        self._pending_writes.clear()
+
+    def write_report_file(self) -> None:
+        with self.cond:
+            if self._report_written:
+                return
+            path = self.report_path
+            status = self.status
+            text = self.last_assistant_text.strip()
+            error = self.error
+            self._report_written = True
+        content = text if status == "completed" else (f"错误: {error or status}" + (f"\n\n{text}" if text else ""))
+        try:
+            _ensure_log_dir(path.parent)
+            path.write_text((content or "(empty output)") + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def start_turn(self, task_text: str, timeout: float = 30.0) -> None:
+        turn_gen = self._turn_generation
+        before = _workspace_state(self.repo_root) if self.mode in WRITE_MODES else None
+        try:
+            self._rpc_call(
+                "session/prompt",
+                {
+                    "sessionId": self.session_id,
+                    "contentBlocks": [{"type": "text", "text": task_text}],
+                },
+                timeout=timeout,
+            )
+        except Exception as exc:
+            with self.cond:
+                if self.closed or self.status == "cancelled":
+                    return
+                self.status = "failed"
+                self.phase = "failed"
+                self.current_tool = None
+                self.inflight_tools.clear()
+                self.error = f"发送 session/prompt 失败: {exc}"
+                self.finished_at = time.monotonic()
+                self.state_seq += 1
+                self.cond.notify_all()
+            self.write_report_file()
+            self._flush_log()
+            self._emit_state_change()
+            return
+
+        waiter = threading.Thread(
+            target=self._wait_turn_loop,
+            args=(turn_gen, before),
+            daemon=True,
+        )
+        waiter.start()
+
+    def _wait_turn_loop(self, turn_gen: int, before: WorkspaceState | None) -> None:
+        failure = None
+        try:
+            self._rpc_call(
+                "session/wait",
+                {"sessionId": self.session_id},
+                timeout=None,
+            )
+        except Exception as exc:
+            failure = str(exc)
+
+        with self.cond:
+            if self._turn_generation != turn_gen or self.status == "cancelled":
+                return
+            self._flush_pending_writes_locked()
+            known_paths = set(self._file_changes.keys())
+
+        after = _workspace_state(self.repo_root) if before is not None else None
+        delta = (
+            _workspace_delta(before, after, exclude_paths=known_paths)
+            if before is not None and after is not None
+            else []
+        )
+        with self.cond:
+            if self._turn_generation != turn_gen or self.status == "cancelled":
+                return
+            self._flush_pending_writes_locked()
+            # 仅补齐未被结构化写工具覆盖的变化，避免重复计数。
+            missing = [r for r in delta if r["path"] not in self._file_changes]
+            self._workspace_paths.update(r["path"] for r in missing)
+            self._commit_write_records_locked(missing)
+            if self.mode in WRITE_MODES and (after is None or any("diff" not in r for r in missing)):
+                self._diff_truncated = True
+            self.pending_request = None
+            self.status = self.phase = "failed" if failure is not None else "completed"
+            if failure is not None:
+                self.error = failure
+            self.current_tool = None
+            self.inflight_tools.clear()
+            self.finished_at = time.monotonic()
+            self.state_seq += 1
+            self.cond.notify_all()
+        self.write_report_file()
+        self._flush_log()
+        self._emit_state_change()
+
+    def respond_approval(self, request_id: str, decision: str) -> None:
+        outcome_map = {
+            "allow": "allowed-once",
+            "reject": "rejected",
+            "cancel": "cancelled",
+        }
+        if decision not in outcome_map:
+            raise ValueError(f"非法审批决策: {decision}（仅支持 allow/reject/cancel）")
+        with self.cond:
+            req = self.pending_request
+            if req is None or req.kind != "approval" or req.request_id != request_id:
+                raise ValueError(f"未找到匹配的待审批请求 request_id={request_id}")
+            rpc_id = req.rpc_id
+            self.pending_request = None
+            self.status = "running"
+            self.phase = "thinking"
+            self.state_seq += 1
+            self.cond.notify_all()
+
+        self._send_frame({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {"outcome": outcome_map[decision]},
+        })
+
+    def respond_question(
+        self,
+        request_id: str,
+        answers: list[dict[str, Any]] | None,
+        cancelled: bool,
+    ) -> None:
+        with self.cond:
+            req = self.pending_request
+            if req is None or req.kind != "question" or req.request_id != request_id:
+                raise ValueError(f"未找到匹配的待回答提问 request_id={request_id}")
+            rpc_id = req.rpc_id
+            self.pending_request = None
+            self.status = "running"
+            self.phase = "thinking"
+            self.state_seq += 1
+            self.cond.notify_all()
+
+        result: dict[str, Any] = (
+            {"cancelled": True} if cancelled else {"answers": answers or []}
+        )
+        self._send_frame({"jsonrpc": "2.0", "id": rpc_id, "result": result})
+
+    def close(self, graceful: bool = True) -> None:
+        with self.cond:
+            if self.closed:
+                return
+            self.closed = True
+            req = self.pending_request
+            self.pending_request = None
+            self.cond.notify_all()
+
+        if req is not None and self._proc is not None and self._proc.poll() is None:
+            try:
+                if req.kind == "approval":
+                    self._send_frame({
+                        "jsonrpc": "2.0",
+                        "id": req.rpc_id,
+                        "result": {"outcome": "cancelled"},
+                    })
+                elif req.kind == "question":
+                    self._send_frame({
+                        "jsonrpc": "2.0",
+                        "id": req.rpc_id,
+                        "result": {"cancelled": True},
+                    })
+            except OSError:
+                pass
+
+        if graceful and self._proc is not None and self._proc.poll() is None:
+            try:
+                self._rpc_call("shutdown", {}, timeout=2.0)
+            except Exception:
+                pass
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if self._proc is not None:
+            _kill_process_tree(self._proc)
+            try:
+                self._proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+        self._fail_all_pending(RuntimeError("dsh worker 已关闭"))
+
+        if self._out_thread is not None:
+            self._out_thread.join(timeout=2.0)
+        if self._err_thread is not None:
+            self._err_thread.join(timeout=2.0)
+
+        with self._log_lock:
+            try:
+                if not self._log_fp.closed:
+                    self._log_fp.flush()
+                    self._log_fp.close()
+            except OSError:
+                pass
+
+        non_empty = [line for line in self.stderr_lines if line.strip() != ""]
+        if non_empty:
+            try:
+                self.stderr_log_path.write_text(
+                    "\n".join(self.stderr_lines) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        if self._temp_patch_path is not None:
+            try:
+                self._temp_patch_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._temp_patch_path = None
+
+    def _rpc_call(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        timeout: float | None,
+    ) -> Any:
+        with self._rpc_lock:
+            self._rpc_counter += 1
+            rpc_id = f"sdk_{self.task_id}_{self._rpc_counter}"
+            fut: Future[Any] = Future()
+            self._pending_rpcs[rpc_id] = fut
+
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "id": rpc_id, "method": method}
+        if params is not None:
+            frame["params"] = params
+        try:
+            self._send_frame(frame)
+        except Exception:
+            with self._rpc_lock:
+                self._pending_rpcs.pop(rpc_id, None)
+            raise
+
+        return fut.result(timeout=timeout)
+
+    def _send_frame(self, frame: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise OSError("dsh stdin 不可用")
+        raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._stdin_lock:
+            self._proc.stdin.write(raw)
+            self._proc.stdin.flush()
+
+    def _fail_all_pending(self, exc: Exception) -> None:
+        with self._rpc_lock:
+            pending = list(self._pending_rpcs.values())
+            self._pending_rpcs.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(exc)
+
+    def _read_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            for raw in self._proc.stderr:
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                self.stderr_lines.append(line)
+                if len(self.stderr_lines) > MAX_STDERR_TAIL:
+                    self.stderr_lines = self.stderr_lines[-MAX_STDERR_TAIL:]
+        except OSError:
+            pass
+
+    def _read_stdout(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for raw in self._proc.stdout:
+                line = raw.decode("utf-8", errors="replace")
+                now = time.monotonic()
+                with self._log_lock:
+                    try:
+                        if not self._log_fp.closed:
+                            self._log_fp.write(line)
+                            if (now - self._last_log_flush_at) >= LOG_FLUSH_INTERVAL_SEC:
+                                self._log_fp.flush()
+                                self._last_log_flush_at = now
+                    except OSError:
+                        pass
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    frame = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(frame, dict):
+                    self._handle_incoming_frame(frame)
+        except OSError:
+            pass
+        finally:
+            self._flush_log()
+            self._fail_all_pending(EOFError("dsh stdout 流已关闭"))
+            with self.cond:
+                if not self.closed and self.status in {"running", "needs_approval", "needs_input"}:
+                    self._flush_pending_writes_locked()
+                    self.status = "failed"
+                    self.phase = "failed"
+                    self.current_tool = None
+                    self.inflight_tools.clear()
+                    self.error = self.error or "dsh 子进程意外退出"
+                    self.pending_request = None
+                    self.finished_at = time.monotonic()
+                    self.state_seq += 1
+                    self.cond.notify_all()
+                    should_write = True
+                else:
+                    should_write = False
+            if should_write:
+                self.write_report_file()
+                self._emit_state_change()
+
+    def _handle_incoming_frame(self, frame: dict[str, Any]) -> None:
+        has_id = "id" in frame and frame["id"] is not None
+        method = frame.get("method")
+        if has_id and isinstance(method, str):
+            self._handle_server_request(
+                frame["id"],
+                method,
+                frame.get("params") if isinstance(frame.get("params"), dict) else {},
+            )
+            return
+        if has_id:
+            rpc_id = str(frame["id"])
+            with self._rpc_lock:
+                fut = self._pending_rpcs.pop(rpc_id, None)
+            if fut is None or fut.done():
+                return
+            err = frame.get("error")
+            if isinstance(err, dict):
+                fut.set_exception(RuntimeError(str(err.get("message") or "JSON-RPC error")))
+            else:
+                fut.set_result(frame.get("result"))
+            return
+        if isinstance(method, str):
+            self._handle_notification(
+                method,
+                frame.get("params") if isinstance(frame.get("params"), dict) else {},
+            )
+
+    def _handle_server_request(
+        self,
+        rpc_id: str | int,
+        method: str,
+        params: dict[str, Any],
+    ) -> None:
+        self.last_event_at = time.monotonic()
+        if method == "approval/request":
+            call_id = params.get("callId") if isinstance(params.get("callId"), str) else None
+            tool_input = self.tool_call_inputs.get(call_id) if call_id else None
+            req = PendingInterrupt(
+                kind="approval",
+                request_id=f"apr-{uuid.uuid4().hex[:8]}",
+                rpc_id=rpc_id,
+                session_id=str(params.get("sessionId") or self.session_id),
+                tool_name=str(params.get("toolName") or "unknown"),
+                call_id=call_id,
+                tool_input=tool_input,
+                reason=params.get("reason") if isinstance(params.get("reason"), str) else None,
+            )
+            with self.cond:
+                self.pending_request = req
+                self.status = "needs_approval"
+                self.phase = "needs_approval"
+                self.state_seq += 1
+                self.cond.notify_all()
+            self._flush_log()
+            self._emit_state_change()
+            return
+
+        if method == "user-question/ask":
+            req_id = str(params.get("requestId") or f"qst-{uuid.uuid4().hex[:8]}")
+            questions = params.get("questions") if isinstance(params.get("questions"), list) else []
+            req = PendingInterrupt(
+                kind="question",
+                request_id=req_id,
+                rpc_id=rpc_id,
+                session_id=str(params.get("sessionId") or self.session_id),
+                questions=questions,
+            )
+            with self.cond:
+                self.pending_request = req
+                self.status = "needs_input"
+                self.phase = "needs_input"
+                self.state_seq += 1
+                self.cond.notify_all()
+            self._flush_log()
+            self._emit_state_change()
+            return
+
+        try:
+            self._send_frame({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32601, "message": f"method not found: {method}"},
+            })
+        except OSError:
+            pass
+
+    def _handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        self.last_event_at = time.monotonic()
+        if method == "user-question.cancelled":
+            req_id = params.get("requestId")
+            with self.cond:
+                if (
+                    self.pending_request is not None
+                    and self.pending_request.kind == "question"
+                    and self.pending_request.request_id == req_id
+                ):
+                    self.pending_request = None
+                    if self.status == "needs_input":
+                        self.status = "running"
+                    self.state_seq += 1
+                    self.cond.notify_all()
+            return
+
+        if method != "session.event":
+            return
+        if params.get("sessionId") != self.session_id:
+            return
+        ev = params.get("event")
+        if not isinstance(ev, dict):
+            return
+
+        ev_type = ev.get("type")
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+        with self.cond:
+            if ev_type == "step/start":
+                self.steps += 1
+                self.phase = "thinking"
+            elif ev_type == "tool/call":
+                self.tool_calls += 1
+                tool_name = str(data.get("name") or "")
+                call_id = data.get("callId")
+                raw_args = data.get("arguments")
+                if isinstance(call_id, str) and call_id:
+                    if len(self.tool_call_inputs) >= MAX_TOOL_INPUT_CACHE:
+                        oldest_key = next(iter(self.tool_call_inputs))
+                        self.tool_call_inputs.pop(oldest_key, None)
+                    self.tool_call_inputs[call_id] = {
+                        "tool": tool_name,
+                        "arguments": raw_args,
+                    }
+                    self.inflight_tools[call_id] = tool_name
+                self.current_tool = tool_name or self.current_tool
+                if tool_name in READ_TOOL_NAMES:
+                    self.read_calls += 1
+                    self.phase = "reading"
+                    parsed_args = _parse_tool_args(raw_args)
+                    raw_path = (
+                        parsed_args.get("file_path")
+                        or parsed_args.get("path")
+                        or parsed_args.get("Path")
+                    )
+                    if isinstance(raw_path, str) and raw_path.strip():
+                        rel_p = _normalize_repo_path(raw_path, self.repo_root, self.cwd)
+                        self.read_file_counts[rel_p] = self.read_file_counts.get(rel_p, 0) + 1
+                elif tool_name in WRITE_TOOL_NAMES:
+                    self.write_calls += 1
+                    self.phase = "writing"
+                    records = _parse_write_tool_call(tool_name, raw_args, self.repo_root, self.cwd)
+                    if records:
+                        if isinstance(call_id, str) and call_id:
+                            self._pending_writes[call_id] = records
+                        else:
+                            self._commit_write_records_locked(records)
+                else:
+                    self.phase = "running_tool"
+            elif ev_type == "tool/result":
+                msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                call_id = data.get("callId") or msg.get("toolCallId")
+                is_err = bool(data.get("isError") or msg.get("isError"))
+                if isinstance(call_id, str) and call_id:
+                    self.inflight_tools.pop(call_id, None)
+                    pending = self._pending_writes.pop(call_id, None)
+                    if pending and not is_err:
+                        self._commit_write_records_locked(pending)
+                if self.inflight_tools:
+                    self.current_tool = next(reversed(self.inflight_tools.values()))
+                else:
+                    self.current_tool = None
+                    if self.status == "running":
+                        self.phase = "thinking"
+            elif ev_type == "compaction/start":
+                self.compactions += 1
+            elif ev_type == "compaction/prune":
+                self.prunes += 1
+            elif ev_type == "assistant/message":
+                details = _extract_usage_details(data.get("usage"), data.get("stream"))
+                if details is not None:
+                    if "total" in details:
+                        self.total_tokens += details["total"]
+                        self.has_tokens = True
+                    if "input" in details:
+                        self.uncached_input_tokens += details["input"]
+                        self.has_uncached_input = True
+                    if "cache_read" in details:
+                        self.cache_read_tokens += details["cache_read"]
+                        self.has_cache_read = True
+                    if "output" in details:
+                        self.output_tokens += details["output"]
+                        self.has_output = True
+                    if "reasoning" in details:
+                        self.reasoning_tokens += details["reasoning"]
+                        self.has_reasoning = True
+                    if "context" in details:
+                        self.peak_context_tokens = max(self.peak_context_tokens, details["context"])
+                message = data.get("message") if isinstance(data.get("message"), dict) else {}
+                content = message.get("content") if isinstance(message.get("content"), list) else []
+                parts = [
+                    block.get("text", "")
+                    for block in content
+                    if isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                ]
+                joined = "".join(parts)
+                if joined.strip():
+                    self.last_assistant_text = joined
+            elif ev_type == "turn/end":
+                self._flush_pending_writes_locked()
+                self.turn_reason = data.get("reason")
+        if ev_type == "turn/end":
+            self._flush_log()
+
+    def format_report(self, max_final_chars: int = 0) -> str:
+        return self.snapshot().format_report(max_final_chars)
+
+    def timing(self) -> dict[str, int]:
+        end = self.finished_at or time.monotonic()
+        return {
+            "elapsed_sec": max(0, int(end - self.started_at)),
+            "last_event_age_sec": max(0, int(end - self.last_event_at)),
+        }
+
+    def _changes_snapshot_locked(self) -> TaskChanges:
+        ordered = sorted(self._file_changes.values(), key=lambda r: r.path)
+        files = tuple(r.to_summary() for r in ordered)
+        for item in files:
+            if item["path"] in self._workspace_paths:
+                item["source"] = "workspace"
+        diffs = tuple((r.path, "\n".join(r.diffs)) for r in ordered)
+        return TaskChanges(
+            task_id=self.task_id,
+            files=files,
+            diffs_by_path=diffs,
+            truncated_diff=self._diff_truncated,
+        )
+
+    def changes_snapshot(self) -> TaskChanges:
+        with self.cond:
+            return self._changes_snapshot_locked()
+
+    def progress_brief(self) -> tuple[int, str]:
+        with self.cond:
+            t = self.timing()
+            tool_part = f" tool={self.current_tool}" if self.current_tool else ""
+            msg = (
+                f"{self.task_id} phase={self.phase}{tool_part} "
+                f"steps={self.steps} tools={self.tool_calls} "
+                f"files_modified={len(self._file_changes)} elapsed={t['elapsed_sec']}s"
+            )
+            return self.steps, msg
+
+    def telemetry_dict(self) -> dict[str, Any]:
+        with self.cond:
+            t = self.timing()
+            end = self.finished_at or time.monotonic()
+            total_reads = sum(self.read_file_counts.values())
+            unique_reads = len(self.read_file_counts)
+            return {
+                "task_id": self.task_id,
+                "session_id": self.session_id,
+                "status": self.status,
+                "phase": self.phase,
+                "mode": self.mode,
+                "agent_mode": self.agent_mode,
+                "label": self.label,
+                **t,
+                "steps": self.steps,
+                "tool_calls": self.tool_calls,
+                "read_calls": self.read_calls,
+                "write_calls": self.write_calls,
+                "unique_files_read": unique_reads,
+                "duplicate_reads": max(0, total_reads - unique_reads),
+                "files_modified": len(self._file_changes),
+                "last_write_age_sec": (
+                    max(0, int(end - self.last_write_at)) if self.last_write_at is not None else None
+                ),
+                "current_tool": self.current_tool,
+                "usage": {
+                    "total_tokens": self.total_tokens if self.has_tokens else None,
+                    "uncached_input_tokens": (
+                        self.uncached_input_tokens if self.has_uncached_input else None
+                    ),
+                    "cache_read_tokens": (
+                        self.cache_read_tokens if self.has_cache_read else None
+                    ),
+                    "output_tokens": self.output_tokens if self.has_output else None,
+                    "reasoning_tokens": (
+                        self.reasoning_tokens if self.has_reasoning else None
+                    ),
+                    "peak_context_tokens": self.peak_context_tokens or None,
+                    "compactions": self.compactions,
+                    "prunes": self.prunes,
+                },
+                "pending_request": (
+                    {
+                        "kind": self.pending_request.kind,
+                        "request_id": self.pending_request.request_id,
+                        "tool_name": self.pending_request.tool_name,
+                    }
+                    if self.pending_request
+                    else None
+                ),
+            }
+
+    def snapshot(self, *, include_changes: bool = False) -> TaskReport:
+        with self.cond:
+            timing = self.timing()
+            task_id = self.task_id
+            status = self.status
+            phase = self.phase
+            steps = self.steps
+            tool_calls = self.tool_calls
+            read_calls = self.read_calls
+            write_calls = self.write_calls
+            files_modified = len(self._file_changes)
+            has_tokens = self.has_tokens
+            total_tokens = self.total_tokens
+            has_uncached = self.has_uncached_input
+            uncached_in = self.uncached_input_tokens
+            has_cache = self.has_cache_read
+            cache_read = self.cache_read_tokens
+            has_out = self.has_output
+            out_tokens = self.output_tokens
+            peak_ctx = self.peak_context_tokens
+            compactions = self.compactions
+            final_text = self.last_assistant_text.strip()
+            req = self.pending_request
+            error = self.error
+            stderr_tail = list(self.stderr_lines[-15:])
+            rel_log = _format_path_for_repo(self.log_path, self.repo_root)
+            rel_report = (
+                _format_path_for_repo(self.report_path, self.repo_root)
+                if self._report_written
+                else ""
+            )
+            rel_stderr = _format_path_for_repo(self.stderr_log_path, self.repo_root)
+            changes = self._changes_snapshot_locked() if include_changes else None
+
+        token_parts: list[str] = []
+        if has_tokens:
+            token_parts.append(f"tokens={total_tokens}")
+        if has_uncached:
+            token_parts.append(f"uncached_in={uncached_in}")
+        if has_cache:
+            token_parts.append(f"cache_read={cache_read}")
+        if has_out:
+            token_parts.append(f"out={out_tokens}")
+        if peak_ctx > 0:
+            token_parts.append(f"peak_ctx={peak_ctx}")
+        if compactions > 0:
+            token_parts.append(f"compactions={compactions}")
+        token_str = (" " + " ".join(token_parts)) if token_parts else ""
+
+        rw_parts: list[str] = []
+        if read_calls or write_calls or files_modified:
+            rw_parts.append(f"read={read_calls}")
+            rw_parts.append(f"write={write_calls}")
+            rw_parts.append(f"files_modified={files_modified}")
+        rw_str = (" " + " ".join(rw_parts)) if rw_parts else ""
+
+        report_part = f" report={rel_report}" if rel_report else ""
+        header = (
+            f"[dsh] task_id={task_id} status={status} phase={phase} session_id={self.session_id} "
+            f"elapsed_sec={timing['elapsed_sec']} last_event_age_sec={timing['last_event_age_sec']} "
+            f"mode={self.mode} agent_mode={self.agent_mode} effort={self.reasoning_effort} steps={steps} tool_calls={tool_calls}{rw_str}{token_str} "
+            f"log={rel_log}{report_part}"
+        )
+        lines: list[str] = []
+
+        if status == "completed":
+            lines.append(final_text or "(empty output)")
+        elif status == "needs_approval" and req is not None:
+            payload: dict[str, Any] = {
+                "request_id": req.request_id,
+                "tool_name": req.tool_name,
+            }
+            if req.call_id:
+                payload["call_id"] = req.call_id
+            if req.tool_input is not None:
+                payload["tool_input"] = req.tool_input
+            if req.reason:
+                payload["reason"] = req.reason
+            lines.append("dsh 子代理请求权限审批，已暂停等待决策：")
+            lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+            lines.append("请先向用户确认是否放行；确认后调用 dsh_approve(task_id, request_id, decision='allow'|'reject'|'cancel')。")
+        elif status == "needs_input" and req is not None:
+            payload = {
+                "request_id": req.request_id,
+                "questions": req.questions or [],
+            }
+            lines.append("dsh 子代理向主代理/用户提问，已暂停等待回答：")
+            lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+            lines.append("请收集答案后调用 dsh_answer(task_id, request_id, answers=[...])。")
+        elif status == "running":
+            lines.append("任务仍在后台执行中；请使用阻塞式 dsh_wait 等待完成或中断，无需高频轮询。")
+        else:
+            lines.append(f"错误: {error or '未知失败'}")
+            non_empty = [l for l in stderr_tail if l.strip()]
+            if non_empty:
+                lines.append(f"stderr 尾部摘要（若已落盘见 {rel_stderr}）：")
+                for item in non_empty:
+                    lines.append(f"  {item}")
+
+        return TaskReport(
+            self.session_id,
+            self.mode,
+            self.agent_mode,
+            self.reasoning_effort,
+            self.cwd,
+            tuple(self.add_dirs),
+            status,
+            header,
+            "\n".join(lines),
+            rel_log,
+            report_path=rel_report,
+            changes=changes,
+        )
+
+
+class DshSubagentManager:
+    """管理所有活跃与可复用的 DshSdkWorker。"""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        log_dir: Path,
+        dsh_bin: str | None = None,
+        idle_ttl: float = 600.0,
+    ) -> None:
+        self.repo_root = repo_root.resolve()
+        self.log_dir = log_dir
+        self.dsh_bin = dsh_bin
+        self.idle_ttl = idle_ttl
+
+        self._lock = threading.Lock()
+        self._state_cond = threading.Condition(self._lock)
+        self._workers: dict[str, DshSdkWorker] = {}
+        self._session_index: dict[str, str] = {}
+        self._starting: set[str] = set()
+        self._starting_write_sid: str | None = None
+        self._results: dict[str, tuple[float, TaskReport]] = {}
+        self._stop = threading.Event()
+        self._cleaner = threading.Thread(target=self._cleanup_loop, daemon=True)
+        self._cleaner.start()
+
+    def notify_waiters(self) -> None:
+        with self._lock:
+            self._state_cond.notify_all()
+
+    def _find_active_write_holder_locked(self) -> str | None:
+        if self._starting_write_sid is not None:
+            return f"session={self._starting_write_sid}(starting)"
+        for worker in self._workers.values():
+            if worker.is_write_task and worker.status not in TERMINAL_STATUSES:
+                return f"{worker.task_id}(status={worker.status}, mode={worker.mode})"
+        return None
+
+    def write_lock_status(self) -> dict[str, Any]:
+        with self._lock:
+            holder = self._find_active_write_holder_locked()
+        return {"locked": holder is not None, "holder": holder}
+
+    def _cleanup_loop(self) -> None:
+        while not self._stop.wait(CLEANUP_INTERVAL_SEC):
+            with self._lock:
+                self._prune_idle_locked()
+                self._prune_results_locked()
+
+    def _resolve_cwd(self, cwd_arg: str | None) -> Path:
+        if not cwd_arg:
+            return self.repo_root
+        candidate = Path(cwd_arg)
+        if not candidate.is_absolute():
+            candidate = self.repo_root / candidate
+        resolved = candidate.resolve()
+        if not resolved.is_dir():
+            raise ValueError(f"指定的 cwd 不存在或不是目录: {resolved}")
+        return resolved
+
+    def _prune_results_locked(self) -> None:
+        # 按回收顺序插入。读取也检查有效期，避免长期空闲后返回过期结果。
+        now = time.monotonic()
+        while self._results:
+            tid = next(iter(self._results))
+            expires, report = self._results[tid]
+            if expires > now and len(self._results) <= MAX_CACHED_RESULTS:
+                break
+            del self._results[tid]
+            if self._session_index.get(report.session_id) == tid:
+                del self._session_index[report.session_id]
+
+    def _archive_locked(self, worker: DshSdkWorker) -> None:
+        self._results[worker.task_id] = (
+            time.monotonic() + RESULT_TTL,
+            worker.snapshot(include_changes=True),
+        )
+        del self._workers[worker.task_id]
+        self._prune_results_locked()
+
+    def _prune_idle_locked(self) -> None:
+        now = time.monotonic()
+        idle_workers: list[DshSdkWorker] = []
+        for worker in list(self._workers.values()):
+            if worker.status in TERMINAL_STATUSES and worker.session_id not in self._starting:
+                idle_workers.append(worker)
+        to_close: list[DshSdkWorker] = []
+        for worker in idle_workers:
+            if worker.finished_at is not None and (now - worker.finished_at) > self.idle_ttl:
+                to_close.append(worker)
+        remaining = [w for w in idle_workers if w not in to_close]
+        if len(remaining) > MAX_WARM_WORKERS:
+            remaining.sort(key=lambda w: w.finished_at or 0.0)
+            to_close.extend(remaining[:-MAX_WARM_WORKERS])
+        for worker in to_close:
+            self._archive_locked(worker)
+            threading.Thread(target=worker.close, kwargs={"graceful": True}, daemon=True).start()
+
+    def start_task(
+        self,
+        *,
+        task: str,
+        mode: str | None = None,
+        agent_mode: str | None = None,
+        reasoning_effort: str | None = None,
+        role: str | None = None,
+        cwd: str | None = None,
+        add_dirs: list[str] | None = None,
+        session_id: str | None = None,
+        label: str | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> str:
+        if os.environ.get(ANTI_RECURSION_ENV) == "1":
+            raise RuntimeError("禁止在 dsh 子代理内部递归调用 dsh-subagent 工具。")
+        if not task or not task.strip():
+            raise ValueError("task 不能为空。")
+        if mode is not None and mode not in VALID_MODES:
+            raise ValueError(f"非法 mode={mode!r}，必须为 {VALID_MODES} 之一。")
+        if role is not None and role not in VALID_ROLES:
+            raise ValueError(f"非法 role={role!r}，必须为 {VALID_ROLES} 之一。")
+
+        effective_task = f"{task}{ROLE_REPORT_SUFFIX[role]}" if role else task
+        if agent_mode is not None and agent_mode not in AGENT_MODES:
+            raise ValueError(f"agent_mode 仅支持 {AGENT_MODES} 之一。")
+        if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"reasoning_effort 仅支持 {REASONING_EFFORTS} 之一。")
+        if session_id:
+            # 模式写入新会话标识，跨进程恢复时无需依赖可过期的任务缓存。
+            match = re.fullmatch(r"session-(minimal|standard|ptc)-[0-9a-f-]{36}", session_id)
+            if not match:
+                raise ValueError("无法确定旧会话的 agent_mode，请新建会话。")
+            if agent_mode is not None and agent_mode != match[1]:
+                raise ValueError("续跑不能切换 agent_mode，请新建会话。")
+            agent_mode = match[1]
+        elif agent_mode is None:
+            agent_mode = "minimal"
+        sid = session_id or f"session-{agent_mode}-{uuid.uuid4()}"
+        acquired_write_slot = False
+        # 原子检查会话启动权与全局单写互斥锁，避免并发修改交叉污染工作区。
+        with self._lock:
+            if sid in self._starting:
+                raise RuntimeError(f"会话 {sid} 正在启动，无法并发派发新回合。")
+            self._prune_results_locked()
+            tid = self._session_index.get(sid)
+            worker = self._workers.get(tid) if tid else None
+            if worker and worker.status not in {"idle", "completed", "failed"}:
+                raise RuntimeError(f"会话 {sid} 当前状态为 {worker.status}，无法开启新回合。")
+            previous: DshSdkWorker | TaskReport | None = worker
+            if previous is None and tid is not None:
+                previous = self._results[tid][1]
+
+            resolved_mode = mode
+            if resolved_mode is None:
+                if role is not None:
+                    resolved_mode = ROLE_DEFAULT_MODE[role]
+                else:
+                    resolved_mode = previous.mode if previous else "danger-full-access"
+            if session_id and agent_mode == "ptc" and previous is not None and resolved_mode != previous.mode:
+                raise ValueError(
+                    f"PTC 会话中途禁止切换权限 mode（原={previous.mode!r}，请求={resolved_mode!r}），请保持原权限或新建会话。"
+                )
+            resolved_effort = (
+                reasoning_effort
+                if reasoning_effort is not None
+                else (previous.reasoning_effort if previous else DEFAULT_REASONING_EFFORT)
+            )
+            is_write_task = _needs_write_lock(resolved_mode, role)
+
+            if is_write_task:
+                holder = self._find_active_write_holder_locked()
+                if holder is not None:
+                    raise RuntimeError(
+                        f"工作区写锁正被 {holder} 占用；在修改任务完成前仅允许并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
+                    )
+                self._starting_write_sid = sid
+                acquired_write_slot = True
+
+            self._starting.add(sid)
+        try:
+            mode = resolved_mode
+            if cwd is None and previous:
+                cwd = str(previous.cwd)
+            resolved_cwd = self._resolve_cwd(cwd)
+            # 显式 [] 撤销额外目录。切换模式或工作区时也不继承旧的写入范围。
+            extra_dirs: list[str] = []
+            if mode == "workspace-write":
+                if add_dirs is None and previous and previous.cwd == resolved_cwd:
+                    extra_dirs = list(previous.add_dirs)
+                else:
+                    extra_dirs = sorted({str((resolved_cwd / d).resolve()) for d in add_dirs or []})
+
+            if worker is not None:
+                if (
+                    worker.is_alive()
+                    and worker.mode == mode
+                    and worker.reasoning_effort == resolved_effort
+                    and worker.cwd == resolved_cwd
+                    and worker.add_dirs == extra_dirs
+                ):
+                    with self._lock:
+                        if self._workers.get(worker.task_id) is not worker or self._stop.is_set():
+                            raise RuntimeError("会话已关闭")
+                        if cancelled and cancelled.is_set():
+                            raise RuntimeError("请求已取消")
+                        tid = f"tsk-{uuid.uuid4().hex[:8]}"
+                        self._archive_locked(worker)
+                        worker.is_write_task = is_write_task
+                        worker.prepare_turn(tid)
+                        worker.label = label
+                        self._workers[tid] = worker
+                        self._session_index[sid] = tid
+                        self._state_cond.notify_all()
+                    worker.start_turn(effective_task)
+                    return tid
+                with self._lock:
+                    if self._workers.get(worker.task_id) is not worker:
+                        raise RuntimeError(f"会话 {sid} 已取消，无法继续。")
+                    self._archive_locked(worker)
+                worker.close(graceful=True)
+
+            # 尝试从同配置空闲进程借用池中复用现有 dsh 进程，避免冷启动
+            borrowed: DshSdkWorker | None = None
+            with self._lock:
+                candidates = [
+                    w
+                    for w in self._workers.values()
+                    if w.status in {"idle", "completed", "failed"}
+                    and w.session_id not in self._starting
+                    and w.is_alive()
+                    and w.sessions_served < MAX_SESSIONS_PER_WORKER
+                    and w.agent_mode == agent_mode
+                    and w.mode == mode
+                    and w.reasoning_effort == resolved_effort
+                    and w.cwd == resolved_cwd
+                    and w.add_dirs == extra_dirs
+                ]
+                if candidates:
+                    candidates.sort(key=lambda w: w.finished_at or 0.0, reverse=True)
+                    borrowed = candidates[0]
+                    self._archive_locked(borrowed)
+
+            if borrowed is not None:
+                tid = f"tsk-{uuid.uuid4().hex[:8]}"
+                try:
+                    borrowed.rebind_session(
+                        task_id=tid,
+                        session_id=sid,
+                        resumed_from_disk=session_id is not None,
+                        is_write_task=is_write_task,
+                        label=label,
+                    )
+                    with self._lock:
+                        abort = self._stop.is_set() or (cancelled and cancelled.is_set())
+                        if not abort:
+                            self._workers[tid] = borrowed
+                            self._session_index[sid] = tid
+                            self._state_cond.notify_all()
+                    if abort:
+                        borrowed.close()
+                        raise RuntimeError("请求已取消")
+                    borrowed.start_turn(effective_task)
+                    return tid
+                except Exception:
+                    borrowed.close(graceful=False)
+                    if cancelled and cancelled.is_set():
+                        raise
+
+            return self._launch(
+                sid,
+                session_id is not None,
+                effective_task,
+                mode,
+                is_write_task,
+                agent_mode,
+                resolved_effort,
+                resolved_cwd,
+                extra_dirs,
+                label,
+                cancelled,
+            )
+        finally:
+            with self._lock:
+                self._starting.discard(sid)
+                if acquired_write_slot and self._starting_write_sid == sid:
+                    self._starting_write_sid = None
+                self._state_cond.notify_all()
+
+    def _launch(
+        self, sid: str, resumed: bool, task: str, mode: str, is_write_task: bool,
+        agent_mode: str, reasoning_effort: str, resolved_cwd: Path,
+        extra_dirs: list[str], label: str | None,
+        cancelled: threading.Event | None,
+    ) -> str:
+        dsh_argv, dsh_extra_env = _prepare_dsh_command(self.dsh_bin)
+        task_id = f"tsk-{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._prune_idle_locked()
+
+        worker = DshSdkWorker(
+            task_id=task_id,
+            session_id=sid,
+            resumed_from_disk=resumed,
+            agent_mode=agent_mode,
+            reasoning_effort=reasoning_effort,
+            mode=mode,
+            is_write_task=is_write_task,
+            cwd=resolved_cwd,
+            add_dirs=extra_dirs,
+            label=label,
+            repo_root=self.repo_root,
+            log_dir=self.log_dir,
+            dsh_argv=dsh_argv,
+            dsh_extra_env=dsh_extra_env,
+            on_state_change=self.notify_waiters,
+        )
+        worker.start()
+
+        with self._lock:
+            abort = self._stop.is_set() or (cancelled and cancelled.is_set())
+            if not abort:
+                worker.prepare_turn(task_id)
+                self._workers[task_id] = worker
+                self._session_index[sid] = task_id
+                self._state_cond.notify_all()
+        if abort:
+            worker.close()
+            raise RuntimeError("请求已取消")
+
+        worker.start_turn(task)
+        return task_id
+
+    def get_worker(self, task_id: str) -> DshSdkWorker:
+        with self._lock:
+            worker = self._workers.get(task_id)
+        if worker is None:
+            raise KeyError(f"未找到 task_id={task_id}")
+        return worker
+
+    def get_task(self, task_id: str) -> TaskReport:
+        with self._lock:
+            self._prune_results_locked()
+            if task_id in self._results:
+                return self._results[task_id][1]
+            if task_id in self._workers:
+                return self._workers[task_id].snapshot()
+        raise KeyError(f"未找到 task_id={task_id}")
+
+    def get_changes(
+        self,
+        task_id: str,
+        *,
+        detail: str = "summary",
+        path: str | None = None,
+        symbol: str | None = None,
+        max_chars: int = 12000,
+    ) -> str:
+        if detail not in {"summary", "diff"}:
+            raise ValueError(f"非法 detail={detail!r}，仅支持 'summary' 或 'diff'。")
+        with self._lock:
+            self._prune_results_locked()
+            if task_id in self._workers:
+                changes = self._workers[task_id].changes_snapshot()
+            elif task_id in self._results:
+                report = self._results[task_id][1]
+                changes = report.changes or TaskChanges(task_id=task_id, files=(), diffs_by_path=())
+            else:
+                raise KeyError(f"未找到 task_id={task_id}")
+        return changes.format_changes(
+            detail=detail,
+            path_filter=path,
+            symbol=symbol,
+            max_chars=max_chars,
+        )
+
+    def wait_tasks(
+        self,
+        task_ids: list[str],
+        *,
+        wait_all: bool = False,
+        timeout_sec: float = MIN_WAIT_SEC,
+        interrupt: threading.Event | None = None,
+        on_progress: Callable[[int, str], None] | None = None,
+        progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
+    ) -> list[TaskReport]:
+        if not task_ids:
+            raise ValueError("task_ids 不能为空列表。")
+        interrupt = interrupt or threading.Event()
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        last_progress_at = time.monotonic()
+
+        while True:
+            progress_payload: tuple[int, str] | None = None
+            with self._state_cond:
+                self._prune_results_locked()
+                tasks: list[DshSdkWorker | TaskReport] = []
+                for tid in task_ids:
+                    if tid in self._workers:
+                        tasks.append(self._workers[tid])
+                    elif tid in self._results:
+                        tasks.append(self._results[tid][1])
+                    else:
+                        raise KeyError(f"未找到 task_id={tid}")
+                statuses = [t.status for t in tasks]
+                ready = all if wait_all else any
+                now = time.monotonic()
+                remaining = deadline - now
+                if (
+                    remaining <= 0
+                    or interrupt.is_set()
+                    or any(s in {"needs_approval", "needs_input"} for s in statuses)
+                    or ready(s in TERMINAL_STATUSES for s in statuses)
+                ):
+                    return [t.snapshot() if isinstance(t, DshSdkWorker) else t for t in tasks]
+                wait_slice = remaining
+                if on_progress is not None and progress_interval_sec > 0:
+                    elapsed_since_prog = now - last_progress_at
+                    if elapsed_since_prog >= progress_interval_sec:
+                        running_workers = [
+                            t for t in tasks if isinstance(t, DshSdkWorker) and t.status == "running"
+                        ]
+                        if running_workers:
+                            briefs = [w.progress_brief() for w in running_workers]
+                            total_steps = sum(b[0] for b in briefs)
+                            progress_payload = (total_steps, "[dsh] " + " | ".join(b[1] for b in briefs))
+                            last_progress_at = now
+                    else:
+                        wait_slice = min(wait_slice, max(0.01, progress_interval_sec - elapsed_since_prog))
+                if progress_payload is None:
+                    self._state_cond.wait(timeout=wait_slice)
+            if progress_payload is not None and on_progress is not None:
+                try:
+                    on_progress(progress_payload[0], progress_payload[1])
+                except Exception:
+                    pass
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            workers = list(self._workers.values())
+        return [w.telemetry_dict() for w in workers]
+
+    def cancel_task(self, task_id: str) -> TaskReport:
+        with self._lock:
+            worker = self._workers.get(task_id)
+            if worker is None:
+                if task_id in self._results:
+                    return self._results[task_id][1]
+                raise KeyError(f"未找到 task_id={task_id}")
+            with worker.cond:
+                if worker.status in TERMINAL_STATUSES:
+                    return worker.snapshot()
+                worker._flush_pending_writes_locked()
+                worker.status = "cancelled"
+                worker.phase = "cancelled"
+                worker.current_tool = None
+                worker.inflight_tools.clear()
+                worker.error = "已取消执行"
+                worker.finished_at = time.monotonic()
+                worker.cond.notify_all()
+            worker.write_report_file()
+            self._archive_locked(worker)
+            self._state_cond.notify_all()
+            report = self._results[task_id][1]
+        worker.close()
+        return report
+
+    def cancel_all(self) -> int:
+        with self._lock:
+            ids = [tid for tid, w in self._workers.items() if w.status not in TERMINAL_STATUSES]
+        return sum(self.cancel_task(tid).status == "cancelled" for tid in ids)
+
+    def shutdown_all(self) -> None:
+        self._stop.set()
+        self._cleaner.join()
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+            self._session_index.clear()
+            self._state_cond.notify_all()
+        if not workers:
+            return
+        if len(workers) == 1:
+            workers[0].close(graceful=True)
+            return
+        threads = [
+            threading.Thread(target=w.close, kwargs={"graceful": True}, daemon=True)
+            for w in workers
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=8.0)
+
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "dsh_run",
+        "description": (
+            "同步运行或续跑本地 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理任务，阻塞至完成、"
+            "失败、触发审批/提问中断或超时。单任务（尤其是修改任务）默认首选本工具。"
+            "服务端执行严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间可并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "发送给 dsh 的清晰闭环任务指令。必须使用英文编写，并要求子代理全程使用英文思考、汇报及编写中间文档；仅代码注释与可能给用户阅读的正式文档可使用中文。",
+                },
+                "agent_mode": AGENT_MODE_SCHEMA,
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
+                "mode": {
+                    "type": "string",
+                    "enum": list(VALID_MODES),
+                    "description": "权限模式（所有任务默认 danger-full-access，由本地安全网拦截高危指令）；续跑省略时沿用已缓存权限。",
+                },
+                "role": {
+                    "type": "string",
+                    "enum": list(VALID_ROLES),
+                    "description": "角色决定汇报要求（默认 agent_mode=minimal、mode=danger-full-access）：recon(只读调研汇报)、implement(编码实现)、verify(测试验收)。",
+                },
+                "cwd": {"type": "string", "description": "可选工作目录（相对仓库根或绝对路径）。"},
+                "add_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "仅 workspace-write 生效的额外可写目录。",
+                },
+                "session_id": {"type": "string", "description": "复用或恢复会话。每轮生成新 task_id，旧 ID 仅查询历史结果。"},
+                "label": {"type": "string", "description": "可选任务简短标签，便于辨识。"},
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 900,
+                    "minimum": 10,
+                    "maximum": 900,
+                    "description": "本次等待上限秒数（10..900，默认 900，任务完成即立即返回）。",
+                },
+                "max_final_chars": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "description": "限制最终返回正文字符数；0 表示不截断，完整正文同时落盘为 .report.md。",
+                },
+            },
+            "required": ["task"],
+        },
+    },
+    {
+        "name": "dsh_spawn",
+        "description": (
+            "异步在后台拉起一个 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理，立即返回 task_id 与 session_id，"
+            "用于并发多个只读任务或「1 写 + N 只读」并发，随后必须直接调用阻塞式 dsh_wait 等待结果。"
+            "严格单写互斥：已有修改任务活动时允许并发派发 mode='read-only' 或 role='recon'/'verify' 任务。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "发送给 dsh 的清晰闭环任务指令。必须使用英文编写，并要求子代理全程使用英文思考、汇报及编写中间文档；仅代码注释与可能给用户阅读的正式文档可使用中文。",
+                },
+                "agent_mode": AGENT_MODE_SCHEMA,
+                "reasoning_effort": REASONING_EFFORT_SCHEMA,
+                "mode": {
+                    "type": "string",
+                    "enum": list(VALID_MODES),
+                    "description": "权限模式（所有任务默认 danger-full-access，由本地安全网拦截高危指令）；续跑省略时沿用已缓存权限。",
+                },
+                "role": {
+                    "type": "string",
+                    "enum": list(VALID_ROLES),
+                    "description": "可选角色预设（均默认 danger-full-access）：recon(调研汇报)、implement(编码实现)、verify(测试验收)。",
+                },
+                "cwd": {"type": "string"},
+                "add_dirs": {"type": "array", "items": {"type": "string"}},
+                "session_id": {"type": "string"},
+                "label": {"type": "string"},
+            },
+            "required": ["task"],
+        },
+    },
+    {
+        "name": "dsh_wait",
+        "description": (
+            "阻塞等待后台任务（不消耗主模型额外轮次，满足条件立即返回）。审批或提问优先返回。"
+            "下一次只等待末行 pending_task_ids 中的任务，列表为空时停止等待。归档结果最多 128 条，保留 1 小时。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "待等待的 task_id 列表。",
+                },
+                "wait_all": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "false 等任一任务结束，true 等全部结束。两种模式遇审批或提问均提前返回。",
+                },
+                "timeout_sec": {
+                    "type": "integer", "default": 900, "minimum": MIN_WAIT_SEC, "maximum": 900,
+                    "description": "等待上限为 180–900 秒（默认 900）。满足条件即立即返回，无需高频轮询。",
+                },
+                "max_final_chars": {"type": "integer", "default": 0, "minimum": 0},
+            },
+            "required": ["task_ids"],
+        },
+    },
+    {
+        "name": "dsh_approve",
+        "description": "响应 status=needs_approval 的 dsh 权限审批挂起请求，放行或拒绝后可立即原地继续执行。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "request_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["allow", "reject", "cancel"]},
+                "wait": {"type": "boolean", "default": True},
+                "timeout_sec": {"type": "integer", "default": 900, "minimum": 1, "maximum": 900},
+            },
+            "required": ["task_id", "request_id", "decision"],
+        },
+    },
+    {
+        "name": "dsh_answer",
+        "description": "响应 status=needs_input 的 dsh 提问挂起请求（answers 每项含 id 与 selected 列表，可选 custom）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "request_id": {"type": "string"},
+                "answers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "selected": {"type": "array", "items": {"type": "string"}},
+                            "custom": {"type": "string"},
+                        },
+                        "required": ["id", "selected"],
+                    },
+                },
+                "cancelled": {"type": "boolean", "default": False},
+                "wait": {"type": "boolean", "default": True},
+                "timeout_sec": {"type": "integer", "default": 900, "minimum": 1, "maximum": 900},
+            },
+            "required": ["task_id", "request_id"],
+        },
+    },
+    {
+        "name": "dsh_manage",
+        "description": (
+            "查询或取消当前 MCP 服务端托管的 dsh 子代理会话，或查看服务端队列与写锁指标。"
+            "注意：任务运行中对 list/status 启用冷却限频，等待完成请直接调用阻塞式 dsh_wait，勿高频轮询。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "status", "cancel", "cancel_all", "metrics"],
+                },
+                "task_id": {"type": "string", "description": "action 为 status 或 cancel 时必填。"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "dsh_changes",
+        "description": (
+            "零模型开销的旁路代码变更摘要工具：按 task_id 返回该任务改动的文件、增删行数及 GDScript/Python 符号摘要，"
+            "或按 path/symbol 精准提取局部 diff，帮助主模型免读大文件快速验收。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "目标任务的 task_id（活动或已归档均可）。"},
+                "detail": {
+                    "type": "string",
+                    "enum": ["summary", "diff"],
+                    "default": "summary",
+                    "description": "summary 返回文件与符号结构化摘要；diff 返回匹配路径或符号的局部补丁。",
+                },
+                "path": {"type": "string", "description": "可选：按仓库相对路径或子串过滤文件。"},
+                "symbol": {"type": "string", "description": "可选（detail=diff 时生效）：按函数/类/变量/信号名只抽取相关变更块。"},
+                "max_chars": {
+                    "type": "integer",
+                    "default": 12000,
+                    "minimum": 0,
+                    "description": "detail=diff 时最大返回字符数（0 表示不截断，默认 12000）。",
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
+]
+
+
+class McpStdioServer:
+    """零依赖 JSON-RPC 2.0 stdio MCP 服务端。"""
+
+    def __init__(
+        self,
+        manager: DshSubagentManager,
+        *,
+        poll_cooldown_sec: float = MANAGE_POLL_COOLDOWN_SEC,
+        progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
+    ) -> None:
+        self.manager = manager
+        self.poll_cooldown_sec = max(0.0, float(poll_cooldown_sec))
+        self.progress_interval_sec = max(0.0, float(progress_interval_sec))
+        self._stdout_lock = threading.Lock()
+        # 拆分控制、短派发与长等待三类线程池，避免长等待阻塞派发或控制查询。
+        self._control = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-control")
+        self._dispatch = ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-dispatch")
+        self._wait_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="mcp-wait")
+        self._requests_lock = threading.Lock()
+        self._requests: dict[str | int, threading.Event] = {}
+
+        self._poll_lock = threading.Lock()
+        self._last_running_list_poll_at: float | None = None
+        self._last_running_status_poll_at: dict[str, float] = {}
+
+        self._metrics_lock = threading.Lock()
+        self._active_by_pool: dict[str, int] = {"control": 0, "dispatch": 0, "wait": 0}
+        self._max_queue_wait_ms: int = 0
+        self._total_requests: int = 0
+        self._recent_requests: deque[dict[str, Any]] = deque(maxlen=20)
+
+    def _select_pool(self, tool_name: str, args: dict[str, Any]) -> tuple[str, ThreadPoolExecutor]:
+        if tool_name in {"dsh_manage", "dsh_changes"}:
+            return "control", self._control
+        if tool_name == "dsh_spawn":
+            return "dispatch", self._dispatch
+        if tool_name in {"dsh_approve", "dsh_answer"} and args.get("wait") is False:
+            return "dispatch", self._dispatch
+        return "wait", self._wait_pool
+
+    def _send(self, frame: dict[str, Any]) -> None:
+        raw = (json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._stdout_lock:
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+
+    def _send_result(self, req_id: str | int, result: Any) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _send_error(self, req_id: str | int, code: int, message: str) -> None:
+        self._send({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+    def _send_progress(self, token: str | int, progress: int, message: str) -> None:
+        self._send({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": token,
+                "progress": progress,
+                "message": message,
+            },
+        })
+
+    def _server_metrics(self) -> dict[str, Any]:
+        with self._metrics_lock:
+            active = dict(self._active_by_pool)
+            max_q = self._max_queue_wait_ms
+            total = self._total_requests
+            recent = list(self._recent_requests)
+        return {
+            "active_requests": sum(active.values()),
+            "active_by_pool": active,
+            "total_requests": total,
+            "max_queue_wait_ms": max_q,
+            "poll_cooldown_sec": self.poll_cooldown_sec,
+            "write_lock": self.manager.write_lock_status(),
+            "recent_requests": recent,
+        }
+
+    def _check_list_poll_cooldown(self, items: list[dict[str, Any]]) -> str | None:
+        running_ids = [item["task_id"] for item in items if item.get("status") == "running"]
+        if not running_ids or self.poll_cooldown_sec <= 0:
+            return None
+        now = time.monotonic()
+        with self._poll_lock:
+            last = self._last_running_list_poll_at
+            if last is not None and (now - last) < self.poll_cooldown_sec:
+                age = int(now - last)
+                return (
+                    f"[dsh] 轮询冷却中（距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                    f"仍有任务在后台运行 {json.dumps(running_ids)}，请直接调用阻塞式 "
+                    "dsh_wait(task_ids=..., wait_all=true, timeout_sec=900) 等待完成，勿高频轮询。"
+                    "如需中止请使用 dsh_manage(action='cancel')。"
+                )
+            self._last_running_list_poll_at = now
+        return None
+
+    def _check_status_poll_cooldown(self, task_id: str, status: str) -> str | None:
+        if status != "running" or self.poll_cooldown_sec <= 0:
+            with self._poll_lock:
+                self._last_running_status_poll_at.pop(task_id, None)
+            return None
+        now = time.monotonic()
+        with self._poll_lock:
+            if len(self._last_running_status_poll_at) > 256:
+                expired = [
+                    tid
+                    for tid, ts in self._last_running_status_poll_at.items()
+                    if (now - ts) >= self.poll_cooldown_sec
+                ]
+                for tid in expired:
+                    self._last_running_status_poll_at.pop(tid, None)
+            last = self._last_running_status_poll_at.get(task_id)
+            if last is not None and (now - last) < self.poll_cooldown_sec:
+                age = int(now - last)
+                return (
+                    f"[dsh] 轮询冷却中（task_id={task_id} 距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                    "任务仍在后台运行，请直接调用阻塞式 dsh_wait(task_ids=[...], timeout_sec=900) 等待完成，勿高频轮询。"
+                )
+            self._last_running_status_poll_at[task_id] = now
+        return None
+
+    def _call_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        interrupt: threading.Event | None = None,
+        progress_token: str | int | None = None,
+    ) -> tuple[str, bool]:
+        on_progress: Callable[[int, str], None] | None = None
+        if progress_token is not None:
+            def _emit(step_count: int, message: str) -> None:
+                self._send_progress(progress_token, step_count, message)
+            on_progress = _emit
+
+        try:
+            if interrupt and interrupt.is_set():
+                return "请求已取消", True
+            if name == "dsh_run":
+                timeout_sec = max(10, min(900, int(args.get("timeout_sec", 900))))
+                max_chars = max(0, int(args.get("max_final_chars", 0)))
+                tid = self.manager.start_task(
+                    cancelled=interrupt,
+                    task=str(args.get("task", "")),
+                    mode=args.get("mode"),
+                    agent_mode=args.get("agent_mode"),
+                    reasoning_effort=args.get("reasoning_effort"),
+                    role=args.get("role"),
+                    cwd=args.get("cwd"),
+                    add_dirs=args.get("add_dirs"),
+                    session_id=args.get("session_id"),
+                    label=args.get("label"),
+                )
+                result = self.manager.wait_tasks(
+                    [tid],
+                    timeout_sec=timeout_sec,
+                    interrupt=interrupt,
+                    on_progress=on_progress,
+                    progress_interval_sec=self.progress_interval_sec,
+                )[0]
+                if interrupt and interrupt.is_set():
+                    self.manager.cancel_task(tid)
+                return result.format_report(max_chars), result.status == "failed"
+
+            if name == "dsh_spawn":
+                tid = self.manager.start_task(
+                    task=str(args.get("task", "")),
+                    mode=args.get("mode"),
+                    agent_mode=args.get("agent_mode"),
+                    reasoning_effort=args.get("reasoning_effort"),
+                    role=args.get("role"),
+                    cwd=args.get("cwd"),
+                    add_dirs=args.get("add_dirs"),
+                    session_id=args.get("session_id"),
+                    label=args.get("label"),
+                )
+                return self.manager.get_task(tid).format_report(), False
+
+            if name == "dsh_wait":
+                task_ids = [str(tid) for tid in (args.get("task_ids") or [])]
+                wait_all = bool(args.get("wait_all", False))
+                timeout_sec = max(MIN_WAIT_SEC, min(900, int(args.get("timeout_sec", 900))))
+                max_chars = max(0, int(args.get("max_final_chars", 0)))
+                workers = self.manager.wait_tasks(
+                    task_ids,
+                    wait_all=wait_all,
+                    timeout_sec=float(timeout_sec),
+                    interrupt=interrupt,
+                    on_progress=on_progress,
+                    progress_interval_sec=self.progress_interval_sec,
+                )
+                blocks = [w.format_report(max_final_chars=max_chars) for w in workers]
+                any_failed = any(w.status == "failed" for w in workers)
+                pending = [tid for tid, w in zip(task_ids, workers) if w.status == "running"]
+                return "\n\n".join(blocks) + "\n[dsh] pending_task_ids=" + json.dumps(pending), any_failed
+
+            if name == "dsh_approve":
+                task_id = str(args.get("task_id", ""))
+                request_id = str(args.get("request_id", ""))
+                decision = str(args.get("decision", ""))
+                wait_flag = bool(args.get("wait", True))
+                timeout_sec = max(1, min(900, int(args.get("timeout_sec", 900))))
+                worker = self.manager.get_worker(task_id)
+                worker.respond_approval(request_id, decision)
+                if wait_flag:
+                    self.manager.wait_tasks(
+                        [task_id],
+                        timeout_sec=timeout_sec,
+                        interrupt=interrupt,
+                        on_progress=on_progress,
+                        progress_interval_sec=self.progress_interval_sec,
+                    )
+                result = self.manager.get_task(task_id)
+                return result.format_report(), result.status == "failed"
+
+            if name == "dsh_answer":
+                task_id = str(args.get("task_id", ""))
+                request_id = str(args.get("request_id", ""))
+                cancelled = bool(args.get("cancelled", False))
+                answers = args.get("answers")
+                wait_flag = bool(args.get("wait", True))
+                timeout_sec = max(1, min(900, int(args.get("timeout_sec", 900))))
+                worker = self.manager.get_worker(task_id)
+                worker.respond_question(request_id, answers, cancelled)
+                if wait_flag:
+                    self.manager.wait_tasks(
+                        [task_id],
+                        timeout_sec=timeout_sec,
+                        interrupt=interrupt,
+                        on_progress=on_progress,
+                        progress_interval_sec=self.progress_interval_sec,
+                    )
+                result = self.manager.get_task(task_id)
+                return result.format_report(), result.status == "failed"
+
+            if name == "dsh_manage":
+                action = str(args.get("action", ""))
+                if action == "list":
+                    items = self.manager.list_tasks()
+                    throttled = self._check_list_poll_cooldown(items)
+                    if throttled is not None:
+                        return throttled, False
+                    return json.dumps(items, ensure_ascii=False, indent=2), False
+                if action == "status":
+                    tid = str(args.get("task_id", ""))
+                    result = self.manager.get_task(tid)
+                    throttled = self._check_status_poll_cooldown(tid, result.status)
+                    if throttled is not None:
+                        return throttled, False
+                    return result.format_report(), result.status == "failed"
+                if action == "cancel":
+                    worker = self.manager.cancel_task(str(args.get("task_id", "")))
+                    return worker.format_report(), False
+                if action == "cancel_all":
+                    count = self.manager.cancel_all()
+                    return json.dumps({"cancelled": count}, ensure_ascii=False), False
+                if action == "metrics":
+                    return json.dumps(self._server_metrics(), ensure_ascii=False, indent=2), False
+                return f"未知 manage action: {action}", True
+
+            if name == "dsh_changes":
+                tid = str(args.get("task_id", ""))
+                detail = str(args.get("detail") or "summary")
+                path_filter = args.get("path")
+                symbol = args.get("symbol")
+                max_chars = max(0, int(args.get("max_chars", 12000)))
+                text = self.manager.get_changes(
+                    tid,
+                    detail=detail,
+                    path=str(path_filter) if isinstance(path_filter, str) and path_filter else None,
+                    symbol=str(symbol) if isinstance(symbol, str) and symbol else None,
+                    max_chars=max_chars,
+                )
+                return text, False
+
+            return f"未知工具: {name}", True
+        except Exception as exc:
+            return f"工具 {name} 执行错误: {exc}", True
+
+    def _handle_tools_call(
+        self,
+        req_id: str | int,
+        params: dict[str, Any],
+        pool_name: str,
+        received_at: float,
+    ) -> None:
+        started_at = time.monotonic()
+        queue_wait_ms = max(0, int((started_at - received_at) * 1000))
+        with self._metrics_lock:
+            self._active_by_pool[pool_name] = self._active_by_pool.get(pool_name, 0) + 1
+            self._total_requests += 1
+            if queue_wait_ms > self._max_queue_wait_ms:
+                self._max_queue_wait_ms = queue_wait_ms
+        try:
+            with self._requests_lock:
+                interrupt = self._requests[req_id]
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not tool_name:
+                with self._requests_lock:
+                    self._requests.pop(req_id, None)
+                self._send_error(req_id, -32602, "tools/call requires a non-empty tool name")
+                return
+            raw_args = params.get("arguments")
+            args = raw_args if isinstance(raw_args, dict) else {}
+            meta = params.get("_meta")
+            raw_token = meta.get("progressToken") if isinstance(meta, dict) else None
+            progress_token = raw_token if isinstance(raw_token, (str, int)) else None
+            text, is_error = self._call_tool(tool_name, args, interrupt, progress_token)
+            with self._requests_lock:
+                self._requests.pop(req_id, None)
+            finished_at = time.monotonic()
+            with self._metrics_lock:
+                self._recent_requests.append({
+                    "tool": tool_name,
+                    "pool": pool_name,
+                    "queue_wait_ms": queue_wait_ms,
+                    "duration_ms": max(0, int((finished_at - started_at) * 1000)),
+                    "is_error": is_error,
+                })
+            if interrupt.is_set():
+                return
+            self._send_result(
+                req_id,
+                {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": is_error,
+                },
+            )
+        finally:
+            with self._metrics_lock:
+                self._active_by_pool[pool_name] = max(0, self._active_by_pool.get(pool_name, 1) - 1)
+
+    def serve_forever(self) -> int:
+        try:
+            while True:
+                raw_line = sys.stdin.buffer.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    _log_diag(f"忽略非法 JSON 行: {exc}")
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+
+                req_id = frame.get("id")
+                method = frame.get("method")
+                if req_id is None:
+                    if method == "notifications/cancelled" and isinstance(frame.get("params"), dict):
+                        target = frame["params"].get("requestId")
+                        if isinstance(target, (str, int)):
+                            with self._requests_lock:
+                                event = self._requests.get(target)
+                                if event:
+                                    event.set()
+                            self.manager.notify_waiters()
+                    continue
+                if not isinstance(method, str):
+                    self._send_error(req_id, -32600, "Invalid Request: missing method")
+                    continue
+
+                params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+                if method == "initialize":
+                    client_ver = params.get("protocolVersion")
+                    proto = (
+                        client_ver
+                        if isinstance(client_ver, str) and client_ver in SUPPORTED_PROTOCOL_VERSIONS
+                        else DEFAULT_PROTOCOL_VERSION
+                    )
+                    self._send_result(
+                        req_id,
+                        {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": "dsh-subagent", "version": "0.2.0"},
+                        },
+                    )
+                elif method == "ping":
+                    self._send_result(req_id, {})
+                elif method == "tools/list":
+                    self._send_result(req_id, {"tools": TOOL_DEFINITIONS})
+                elif method == "tools/call":
+                    with self._requests_lock:
+                        if req_id in self._requests:
+                            self._send_error(req_id, -32600, "Duplicate request id")
+                            continue
+                        self._requests[req_id] = threading.Event()
+                    tool_name = str(params.get("name") or "")
+                    raw_args = params.get("arguments")
+                    args = raw_args if isinstance(raw_args, dict) else {}
+                    pool_name, pool = self._select_pool(tool_name, args)
+                    pool.submit(
+                        self._handle_tools_call,
+                        req_id,
+                        params,
+                        pool_name,
+                        time.monotonic(),
+                    )
+                else:
+                    self._send_error(req_id, -32601, f"Method not found: {method}")
+        finally:
+            with self._requests_lock:
+                for event in self._requests.values():
+                    event.set()
+            self._wait_pool.shutdown(wait=False)
+            self._dispatch.shutdown(wait=False)
+            self._control.shutdown(wait=False)
+            self.manager.shutdown_all()
+        return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="DeepSeek Harness (dsh --profile sdk-preset) 原生 MCP 子代理服务端。",
+    )
+    parser.add_argument("--dsh-bin", default=None, help="显式指定 dsh 可执行文件（多用于测试）。")
+    parser.add_argument(
+        "--log-dir",
+        default=str(DEFAULT_LOG_DIR),
+        help="原始事件流与 stderr 日志存放目录。",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=str(REPO_ROOT),
+        help="工作区根目录（默认自动定位仓库根）。",
+    )
+    parser.add_argument(
+        "--idle-ttl",
+        type=float,
+        default=600.0,
+        help="空闲温会话进程保留秒数（默认 600）。",
+    )
+    parser.add_argument(
+        "--poll-cooldown",
+        type=float,
+        default=MANAGE_POLL_COOLDOWN_SEC,
+        help="运行中任务重复调用 dsh_manage list/status 的冷却秒数（默认 120）。",
+    )
+    parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=PROGRESS_INTERVAL_SEC,
+        help="dsh_run/dsh_wait 推送 MCP notifications/progress 心跳的间隔秒数（默认 25）。",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manager = DshSubagentManager(
+        repo_root=Path(args.repo_root),
+        log_dir=Path(args.log_dir),
+        dsh_bin=args.dsh_bin,
+        idle_ttl=args.idle_ttl,
+    )
+    atexit.register(manager.shutdown_all)
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        manager.shutdown_all()
+        raise SystemExit(0)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
+
+    server = McpStdioServer(
+        manager,
+        poll_cooldown_sec=args.poll_cooldown,
+        progress_interval_sec=args.progress_interval,
+    )
+    return server.serve_forever()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

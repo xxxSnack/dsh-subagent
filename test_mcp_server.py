@@ -1,0 +1,1535 @@
+#!/usr/bin/env python3
+"""tools/dsh/mcp_server.py 的零外部依赖单元测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+if __package__:
+    from . import mcp_server
+else:
+    import mcp_server
+
+REPO_ROOT = Path(__file__).resolve().parent
+MCP_SERVER = REPO_ROOT / "mcp_server.py"
+
+MOCK_SDK_DSH_CODE = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+STATE_FILE = os.environ.get("MOCK_DSH_STATE_FILE")
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def read_frame():
+    line = sys.stdin.readline()
+    if not line:
+        return None
+    line = line.strip()
+    if not line:
+        return {}
+    return json.loads(line)
+
+
+def load_persisted(sid):
+    if not STATE_FILE:
+        return None
+    p = Path(STATE_FILE)
+    if not p.exists():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return data.get(sid)
+
+
+def save_persisted(sid, val):
+    if not STATE_FILE:
+        return
+    p = Path(STATE_FILE)
+    data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    data[sid] = val
+    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+initialized_info = None
+sessions = {}
+resumed_sessions = set()
+
+# 将收到的命令行与关键环境变量记录到 state 以便断言
+argv_record = sys.argv[1:]
+perm_mode = os.environ.get("DSH_PERMISSION_MODE")
+recursion_flag = os.environ.get("DSH_SUBAGENT_ACTIVE")
+
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    if not frame:
+        continue
+    req_id = frame.get("id")
+    method = frame.get("method")
+    params = frame.get("params") or {}
+
+    if method == "initialize":
+        initialized_info = {
+            "pid": os.getpid(),
+            "params": params,
+            "argv": argv_record,
+            "DSH_PERMISSION_MODE": perm_mode,
+            "DSH_SUBAGENT_ACTIVE": recursion_flag,
+        }
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.0.1"}},
+        })
+    elif method == "session/resume":
+        sid = params["sessionId"]
+        resumed_sessions.add(sid)
+        prev = load_persisted(sid) or "none"
+        sessions[sid] = {"history": [prev]}
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["contentBlocks"][0]["text"]
+        sess = sessions.setdefault(sid, {"history": []})
+        sess["last_prompt"] = text
+        sess["history"].append(text)
+        save_persisted(sid, text)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"messageId": "msg-1"}})
+    elif method == "session/wait":
+        sid = params["sessionId"]
+        sess = sessions[sid]
+        prompt = sess["last_prompt"]
+
+        if prompt.startswith("SLOW:"):
+            time.sleep(float(prompt.split(":", 1)[1]))
+
+        if prompt == "TRIGGER_APPROVAL":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 1}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/call",
+                        "data": {"callId": "call_bash_1", "name": "pwsh", "arguments": "{\"command\":\"echo hi\"}"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": "srv_apr_1",
+                "method": "approval/request",
+                "params": {
+                    "sessionId": sid,
+                    "toolName": "pwsh",
+                    "callId": "call_bash_1",
+                    "reason": "Need permission outside sandbox",
+                },
+            })
+            resp = read_frame()
+            outcome = (resp or {}).get("result", {}).get("outcome")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"totalTokens": 120},
+                            "message": {
+                                "content": [
+                                    {"type": "reasoning", "text": "SECRET_THINKING_" + ("X" * 3000)},
+                                    {"type": "text", "text": f"APPROVAL_OUTCOME:{outcome}"},
+                                ]
+                            },
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif prompt == "TRIGGER_QUESTION":
+            send({
+                "jsonrpc": "2.0",
+                "id": "srv_q_1",
+                "method": "user-question/ask",
+                "params": {
+                    "requestId": "uq-99",
+                    "sessionId": sid,
+                    "questions": [{"id": "q1", "prompt": "Choose mode", "options": ["A", "B"]}],
+                },
+            })
+            resp = read_frame()
+            ans = (resp or {}).get("result", {})
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"inputTokens": 30, "outputTokens": 20},
+                            "message": {"content": [{"type": "text", "text": "ANSWER:" + json.dumps(ans, ensure_ascii=False)}]},
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif prompt == "INSPECT_INIT":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 1}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/call",
+                        "data": {"callId": "c1", "name": "read", "arguments": "{\"path\":\"a.txt\"}"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/result",
+                        "data": {"message": {"toolCallId": "c1", "content": [{"type": "text", "text": "BIG_TOOL_BLOB_" + ("T" * 4000)}]}},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"totalTokens": 777},
+                            "message": {
+                                "content": [
+                                    {"type": "reasoning", "text": "INTERNAL_COT_" + ("R" * 4000)},
+                                    {"type": "text", "text": json.dumps(initialized_info, ensure_ascii=False)},
+                                ]
+                            },
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif prompt == "RICH_TELEMETRY_AND_PATCH":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 1}}},
+            })
+            # 重复读取同一文件 3 次 + 另一文件 1 次 => unique=2, duplicate=2
+            for idx, fp_name in enumerate(["src/domain/a.gd", "src/domain/a.gd", "src/domain/a.gd", "src/domain/b.gd"]):
+                cid = f"rd_{idx}"
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session.event",
+                    "params": {
+                        "sessionId": sid,
+                        "event": {
+                            "type": "tool/call",
+                            "data": {"callId": cid, "name": "read", "arguments": json.dumps({"file_path": fp_name})},
+                        },
+                    },
+                })
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session.event",
+                    "params": {
+                        "sessionId": sid,
+                        "event": {
+                            "type": "tool/result",
+                            "data": {"message": {"toolCallId": cid, "content": [{"type": "text", "text": "ok"}]}},
+                        },
+                    },
+                })
+            # 一个成功的 apply_patch（包含 Add File 与 Update File）
+            patch_input = (
+                "*** Begin Patch\n"
+                "*** Add File: src/domain/state/potion_payload.gd\n"
+                "+class_name PotionPayload\n"
+                "+extends RefCounted\n"
+                "+const SCHEMA_VERSION := 2\n"
+                "+var label: StringName = &\"\"\n"
+                "+func to_data() -> Dictionary:\n"
+                "+\treturn {\"label\": String(label)}\n"
+                "*** Update File: src/domain/state/item_stack.gd\n"
+                "@@ func stack_key() -> String:\n"
+                "-\treturn String(item_id)\n"
+                "+\treturn \"%s:%s\" % [String(item_id), String(potion_tag)]\n"
+                "@@ func _helper() -> void:\n"
+                "-\tpass\n"
+                "+\tvar x := 1\n"
+                "*** End Patch\n"
+            )
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/call",
+                        "data": {"callId": "wp_ok", "name": "apply_patch", "arguments": json.dumps({"input": patch_input})},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/result",
+                        "data": {"message": {"toolCallId": "wp_ok", "isError": False, "content": [{"type": "text", "text": "patched"}]}},
+                    },
+                },
+            })
+            # 一个失败的 write_file，不应污染 dsh_changes
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/call",
+                        "data": {"callId": "wp_err", "name": "write", "arguments": json.dumps({"file_path": "src/domain/failed_file.gd", "content": "func nope(): pass"})},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "tool/result",
+                        "data": {"message": {"toolCallId": "wp_err", "isError": True, "content": [{"type": "text", "text": "permission denied"}]}},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "compaction/prune", "data": {}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "compaction/start", "data": {}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"inputTokens": 10000, "cacheReadTokens": 40000, "outputTokens": 500, "totalTokens": 50500},
+                            "message": {"content": [{"type": "text", "text": "step1"}]},
+                        },
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 2}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"inputTokens": 2000, "cacheReadTokens": 88000, "outputTokens": 300, "totalTokens": 90300},
+                            "message": {"content": [{"type": "text", "text": "自然语言最终汇报：已完成药剂载荷与堆叠键改动。"}]},
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        else:
+            resumed_tag = "resumed" if sid in resumed_sessions else "fresh"
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"sessionId": sid, "event": {"type": "step/start", "data": {"turn": 1, "step": 1}}},
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {
+                    "sessionId": sid,
+                    "event": {
+                        "type": "assistant/message",
+                        "data": {
+                            "usage": {"totalTokens": 55},
+                            "message": {
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": f"ECHO({resumed_tag}):{prompt}|HIST={','.join(sess['history'])}",
+                                    }
+                                ]
+                            },
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        break
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}})
+'''
+
+
+class _McpClient:
+    def __init__(
+        self,
+        *,
+        dsh_bin: str,
+        log_dir: Path,
+        extra_env: dict[str, str] | None = None,
+        extra_args: list[str] | None = None,
+    ) -> None:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        cmd = [
+            sys.executable,
+            str(MCP_SERVER),
+            "--dsh-bin",
+            dsh_bin,
+            "--log-dir",
+            str(log_dir),
+            "--repo-root",
+            str(REPO_ROOT),
+            *(extra_args or []),
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        self._id = 0
+        self.notifications: list[dict[str, Any]] = []
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self._id += 1
+        req_id = self._id
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            frame["params"] = params
+        self.proc.stdin.write((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                stderr = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+                raise AssertionError(f"MCP server closed stdout unexpectedly; stderr={stderr}")
+            msg = json.loads(raw.decode("utf-8"))
+            if "id" not in msg:
+                self.notifications.append(msg)
+                continue
+            return msg
+
+    def send_request_async(self, method: str, params: dict[str, Any] | None = None) -> int:
+        assert self.proc.stdin is not None
+        self._id += 1
+        req_id = self._id
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            frame["params"] = params
+        self.proc.stdin.write((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+        return req_id
+
+    def read_frame(self) -> dict[str, Any]:
+        assert self.proc.stdout is not None
+        raw = self.proc.stdout.readline()
+        if not raw:
+            stderr = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+            raise AssertionError(f"MCP server closed stdout unexpectedly; stderr={stderr}")
+        return json.loads(raw.decode("utf-8"))
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        assert self.proc.stdin is not None
+        frame: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            frame["params"] = params
+        self.proc.stdin.write((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
+        params: dict[str, Any] = {"name": name, "arguments": arguments}
+        if meta is not None:
+            params["_meta"] = meta
+        resp = self.request("tools/call", params)
+        if "error" in resp:
+            raise AssertionError(f"Unexpected JSON-RPC error: {resp['error']}")
+        result = resp["result"]
+        return result["content"][0]["text"], bool(result.get("isError", False))
+
+    def close(self) -> int:
+        if self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+        rc = self.proc.wait(timeout=10)
+        for p in (self.proc.stdout, self.proc.stderr):
+            if p:
+                try:
+                    p.close()
+                except OSError:
+                    pass
+        return rc
+
+
+def _parse_header(report: str) -> tuple[dict[str, str], str]:
+    header, _, body = report.partition("\n---\n")
+    fields: dict[str, str] = {}
+    for token in header.split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            fields[k] = v
+    return fields, body
+
+
+WAIT_PENDING_PREFIX = "[dsh] pending_task_ids="
+
+
+def _split_wait_output(report: str) -> tuple[str, list[str]]:
+    lines = report.splitlines()
+    if not lines or not lines[-1].startswith(WAIT_PENDING_PREFIX):
+        raise AssertionError(f"dsh_wait 输出末行缺少 pending_task_ids: {report!r}")
+    raw_pending = lines[-1][len(WAIT_PENDING_PREFIX):]
+    try:
+        pending = json.loads(raw_pending)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"dsh_wait pending_task_ids 不是合法 JSON: {lines[-1]!r}") from exc
+    if not isinstance(pending, list) or not all(isinstance(item, str) for item in pending):
+        raise AssertionError(f"dsh_wait pending_task_ids 应为字符串列表: {pending!r}")
+    return "\n".join(lines[:-1]), pending
+
+
+def _parse_wait_blocks(report: str) -> tuple[list[str], list[str]]:
+    rest, pending = _split_wait_output(report)
+    blocks = [
+        part.rstrip("\n")
+        for part in re.split(r"(?m)(?=^\[dsh\] task_id=)", rest)
+        if part.strip()
+    ]
+    return blocks, pending
+
+
+class McpServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp_dir.name)
+        self.mock_dsh = self.tmp_path / "mock_sdk_dsh.py"
+        self.mock_dsh.write_text(MOCK_SDK_DSH_CODE, encoding="utf-8")
+        self.log_dir = self.tmp_path / "logs"
+        self.state_file = self.tmp_path / "mock_state.json"
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _new_client(
+        self,
+        extra_env: dict[str, str] | None = None,
+        dsh_bin: str | None = None,
+        extra_args: list[str] | None = None,
+    ) -> _McpClient:
+        env = {"MOCK_DSH_STATE_FILE": str(self.state_file)}
+        if extra_env:
+            env.update(extra_env)
+        client = _McpClient(
+            dsh_bin=dsh_bin if dsh_bin is not None else str(self.mock_dsh),
+            log_dir=self.log_dir,
+            extra_env=env,
+            extra_args=extra_args,
+        )
+        init = client.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {}})
+        self.assertEqual(init["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(init["result"]["serverInfo"]["name"], "dsh-subagent")
+        client.notify("notifications/initialized")
+        return client
+
+    def test_handshake_tools_and_unknown_method(self) -> None:
+        client = self._new_client()
+        try:
+            self.assertEqual(client.request("ping")["result"], {})
+            tools_resp = client.request("tools/list")
+            names = [t["name"] for t in tools_resp["result"]["tools"]]
+            self.assertEqual(
+                names,
+                ["dsh_run", "dsh_spawn", "dsh_wait", "dsh_approve", "dsh_answer", "dsh_manage", "dsh_changes"],
+            )
+            unk = client.request("nonexistent/method")
+            self.assertEqual(unk["error"]["code"], -32601)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_workspace_delta_preserves_existing_edits(self) -> None:
+        subprocess.run(["git", "init", "-q"], cwd=self.tmp_path, check=True)
+        probe = self.tmp_path / "probe.txt"
+        probe.write_text("existing\n", encoding="utf-8")
+        (self.tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+        for mode in ("minimal", "ptc"):
+            before = mcp_server._workspace_state(self.tmp_path)
+            with probe.open("a", encoding="utf-8") as stream:
+                stream.write(mode + "\n")
+            (self.tmp_path / "ignored.txt").write_text(mode, encoding="utf-8")
+            after = mcp_server._workspace_state(self.tmp_path)
+            changes = mcp_server._workspace_delta(before, after)
+            self.assertEqual([r["path"] for r in changes], ["probe.txt"])
+            self.assertEqual(changes[0]["added"], 1)
+            self.assertEqual(changes[0]["removed"], 0)
+            self.assertIn("+" + mode, changes[0]["diff"])
+
+    def test_agent_modes_and_session_binding(self) -> None:
+        client = self._new_client()
+        try:
+            for tool in client.request("tools/list")["result"]["tools"][:2]:
+                schema = tool["inputSchema"]["properties"]["agent_mode"]
+                self.assertEqual(schema["enum"], ["minimal", "standard", "ptc"])
+            for role, expected in (("recon", "minimal"), ("verify", "minimal"), ("implement", "minimal")):
+                report, err = client.call_tool("dsh_run", {"task": "CHECK", "role": role})
+                self.assertFalse(err, report)
+                self.assertEqual(_parse_header(report)[0]["agent_mode"], expected)
+            report, err = client.call_tool("dsh_run", {
+                "task": "INSPECT_INIT", "agent_mode": "ptc", "mode": "read-only",
+            })
+            self.assertFalse(err, report)
+            meta, body = _parse_header(report)
+            self.assertTrue(any(p.endswith("ptc.yml") for p in json.loads(body)["argv"]))
+            args = {"task": "CHECK", "session_id": meta["session_id"]}
+            msg, err = client.call_tool("dsh_run", dict(args, session_id="session-legacy"))
+            self.assertTrue(err, msg)
+            self.assertIn("agent_mode", msg)
+            for bad in ("minimal", "standard"):
+                msg, err = client.call_tool("dsh_spawn", dict(args, agent_mode=bad))
+                self.assertTrue(err, msg)
+                self.assertIn("agent_mode", msg)
+            report, err = client.call_tool("dsh_spawn", args)
+            self.assertFalse(err, report)
+            self.assertEqual(_parse_header(report)[0]["agent_mode"], "ptc")
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_graceful_degradation_when_dsh_missing(self) -> None:
+        # 使用 PATH 为空且传入不存在的 dsh 路径，验证 initialize/tools/list 仍正常
+        client = self._new_client(extra_env={"PATH": ""}, dsh_bin="")
+        try:
+            tools_resp = client.request("tools/list")
+            self.assertEqual(len(tools_resp["result"]["tools"]), 7)
+            text, is_error = client.call_tool("dsh_run", {"task": "hello"})
+            self.assertTrue(is_error)
+            self.assertIn("dsh", text)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_run_strips_thinking_and_tool_blobs_and_records_logs(self) -> None:
+        client = self._new_client()
+        try:
+            report, is_err = client.call_tool(
+                "dsh_run",
+                {"task": "INSPECT_INIT", "mode": "read-only"},
+            )
+            self.assertFalse(is_err)
+            self.assertNotIn("INTERNAL_COT_", report)
+            self.assertNotIn("BIG_TOOL_BLOB_", report)
+
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["status"], "completed")
+            self.assertEqual(meta["mode"], "read-only")
+            self.assertEqual(meta["steps"], "1")
+            self.assertEqual(meta["tool_calls"], "1")
+            self.assertEqual(meta["tokens"], "777")
+
+            payload = json.loads(body)
+            self.assertEqual(payload["params"]["provider"], "opencode-go")
+            self.assertEqual(payload["params"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(payload["params"]["reasoningEffort"], "low")
+            self.assertTrue(payload["params"]["approvalRequests"])
+            self.assertTrue(payload["params"]["capabilities"]["userQuestions"])
+            self.assertEqual(payload["DSH_PERMISSION_MODE"], "read-only")
+            self.assertEqual(payload["DSH_SUBAGENT_ACTIVE"], "1")
+            self.assertIn("sdk-preset", payload["argv"])
+            self.assertEqual(meta["agent_mode"], "minimal")
+            self.assertTrue(any(p.endswith("minimal.yml") for p in payload["argv"]))
+            self.assertTrue(any(p.endswith("opencode_go_flash_max.yml") for p in payload["argv"]))
+            self.assertTrue(any(p.endswith("sdk_subagent.yml") for p in payload["argv"]))
+
+            log_file = Path(meta["log"])
+            self.assertTrue(log_file.exists())
+            raw_log = log_file.read_text(encoding="utf-8")
+            self.assertIn("INTERNAL_COT_", raw_log)
+            self.assertIn("BIG_TOOL_BLOB_", raw_log)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_interactive_approval_allow_and_reject(self) -> None:
+        client = self._new_client()
+        try:
+            report, is_err = client.call_tool("dsh_run", {"task": "TRIGGER_APPROVAL"})
+            self.assertFalse(is_err)
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["status"], "needs_approval")
+            self.assertIn("pwsh", body)
+            self.assertIn("call_bash_1", body)
+            self.assertIn("echo hi", body)
+
+            # 提取 request_id
+            req_id = next(
+                line.split('"request_id": "')[1].split('"')[0]
+                for line in body.splitlines()
+                if '"request_id":' in line
+            )
+            resumed, err2 = client.call_tool(
+                "dsh_approve",
+                {"task_id": meta["task_id"], "request_id": req_id, "decision": "allow", "wait": True},
+            )
+            self.assertFalse(err2)
+            meta2, body2 = _parse_header(resumed)
+            self.assertEqual(meta2["status"], "completed")
+            self.assertEqual(body2.strip(), "APPROVAL_OUTCOME:allowed-once")
+            self.assertNotIn("SECRET_THINKING_", resumed)
+
+            # 热复用同一会话测试 reject 分支：新回合分配新 task_id，旧 ID 保留历史结果
+            report2, _ = client.call_tool(
+                "dsh_run",
+                {"task": "TRIGGER_APPROVAL", "session_id": meta["session_id"]},
+            )
+            meta3, body3 = _parse_header(report2)
+            self.assertEqual(meta3["session_id"], meta["session_id"])
+            self.assertNotEqual(meta3["task_id"], meta["task_id"])
+            old_status, err_old = client.call_tool(
+                "dsh_manage",
+                {"action": "status", "task_id": meta["task_id"]},
+            )
+            self.assertFalse(err_old, old_status)
+            old_meta, old_body = _parse_header(old_status)
+            self.assertEqual(old_meta["task_id"], meta["task_id"])
+            self.assertEqual(old_meta["status"], "completed")
+            self.assertEqual(old_body.strip(), "APPROVAL_OUTCOME:allowed-once")
+            req_id2 = next(
+                line.split('"request_id": "')[1].split('"')[0]
+                for line in body3.splitlines()
+                if '"request_id":' in line
+            )
+            resumed2, _ = client.call_tool(
+                "dsh_approve",
+                {"task_id": meta3["task_id"], "request_id": req_id2, "decision": "reject", "wait": True},
+            )
+            meta4, body4 = _parse_header(resumed2)
+            self.assertEqual(meta4["status"], "completed")
+            self.assertEqual(body4.strip(), "APPROVAL_OUTCOME:rejected")
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_interactive_user_question_answer(self) -> None:
+        client = self._new_client()
+        try:
+            report, is_err = client.call_tool("dsh_run", {"task": "TRIGGER_QUESTION"})
+            self.assertFalse(is_err)
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["status"], "needs_input")
+            self.assertIn("uq-99", body)
+            self.assertIn("Choose mode", body)
+
+            resumed, err2 = client.call_tool(
+                "dsh_answer",
+                {
+                    "task_id": meta["task_id"],
+                    "request_id": "uq-99",
+                    "answers": [{"id": "q1", "selected": ["A"]}],
+                    "wait": True,
+                },
+            )
+            self.assertFalse(err2)
+            meta2, body2 = _parse_header(resumed)
+            self.assertEqual(meta2["status"], "completed")
+            self.assertEqual(body2.strip(), 'ANSWER:{"answers": [{"id": "q1", "selected": ["A"]}]}')
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_spawn_wait_manage_warm_reuse_and_cold_resume(self) -> None:
+        client = self._new_client()
+        try:
+            r1, err1 = client.call_tool("dsh_spawn", {"task": "SLOW:0.2", "label": "worker1"})
+            self.assertFalse(err1, r1)
+            r2, err2 = client.call_tool("dsh_spawn", {"task": "FAST_JOB", "label": "worker2", "mode": "read-only"})
+            self.assertFalse(err2, r2)
+            m1, _ = _parse_header(r1)
+            m2, _ = _parse_header(r2)
+            self.assertEqual(m1["status"], "running")
+            self.assertEqual(m2["status"], "running")
+
+            listed, _ = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertEqual(len(json.loads(listed)), 2)
+
+            waited_all, err_w = client.call_tool(
+                "dsh_wait",
+                {"task_ids": [m1["task_id"], m2["task_id"]], "wait_all": True, "timeout_sec": 30},
+            )
+            self.assertFalse(err_w)
+            waited_blocks, waited_pending = _parse_wait_blocks(waited_all)
+            self.assertEqual(waited_pending, [])
+            self.assertEqual(len(waited_blocks), 2)
+            self.assertIn("ECHO(fresh):SLOW:0.2", waited_all)
+            self.assertIn("ECHO(fresh):FAST_JOB", waited_all)
+
+            # 热复用同一 session_id（不触发 session/resume）：每轮分配新 task_id，旧 ID 保留历史结果
+            warm, _ = client.call_tool(
+                "dsh_run",
+                {"task": "FOLLOWUP_WARM", "session_id": m2["session_id"]},
+            )
+            m_warm, b_warm = _parse_header(warm)
+            self.assertEqual(m_warm["status"], "completed")
+            self.assertEqual(m_warm["session_id"], m2["session_id"])
+            self.assertNotEqual(m_warm["task_id"], m2["task_id"])
+            self.assertEqual(b_warm.strip(), "ECHO(fresh):FOLLOWUP_WARM|HIST=FAST_JOB,FOLLOWUP_WARM")
+            old_m2_status, err_old_m2 = client.call_tool(
+                "dsh_manage",
+                {"action": "status", "task_id": m2["task_id"]},
+            )
+            self.assertFalse(err_old_m2, old_m2_status)
+            old_m2_meta, _ = _parse_header(old_m2_status)
+            self.assertEqual(old_m2_meta["task_id"], m2["task_id"])
+            self.assertEqual(old_m2_meta["status"], "completed")
+            self.assertEqual(old_m2_status, waited_blocks[1])
+
+            # 测试 cancel
+            r3, _ = client.call_tool("dsh_spawn", {"task": "SLOW:5.0"})
+            m3, _ = _parse_header(r3)
+            cancelled, _ = client.call_tool("dsh_manage", {"action": "cancel", "task_id": m3["task_id"]})
+            mc, _ = _parse_header(cancelled)
+            self.assertEqual(mc["status"], "cancelled")
+        finally:
+            self.assertEqual(client.close(), 0)
+
+        # 新起一个 MCP server 实例，验证冷启动 session/resume
+        client2 = self._new_client()
+        try:
+            cold, err_cold = client2.call_tool(
+                "dsh_run",
+                {"task": "COLD_CONTINUE", "session_id": m2["session_id"]},
+            )
+            self.assertFalse(err_cold)
+            m_cold, b_cold = _parse_header(cold)
+            self.assertEqual(m_cold["status"], "completed")
+            self.assertEqual(m_cold["mode"], "danger-full-access")
+            self.assertEqual(m_cold["session_id"], m2["session_id"])
+            self.assertNotEqual(m_cold["task_id"], m_warm["task_id"])
+            self.assertEqual(b_cold.strip(), "ECHO(resumed):COLD_CONTINUE|HIST=FOLLOWUP_WARM,COLD_CONTINUE")
+        finally:
+            self.assertEqual(client2.close(), 0)
+
+    def test_resolve_dsh_from_path(self) -> None:
+        with patch.object(mcp_server.shutil, "which", return_value="dsh.cmd"):
+            self.assertEqual(mcp_server.resolve_dsh_argv(), ["dsh.cmd"])
+
+    def test_resume_applies_permissions_and_directories(self) -> None:
+        client = self._new_client()
+        session: dict[str, str] = {}
+
+        def inspect(**options: Any) -> tuple[dict[str, str], dict[str, Any]]:
+            report, error = client.call_tool("dsh_run", {"task": "INSPECT_INIT", **session, **options})
+            self.assertFalse(error, report)
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["status"], "completed")
+            self.assertEqual(meta["session_id"], session.setdefault("session_id", meta["session_id"]))
+            return meta, json.loads(body)
+
+        try:
+            writable, init = inspect(mode="workspace-write")
+            self.assertEqual(init["DSH_PERMISSION_MODE"], "workspace-write")
+            readonly, init = inspect(mode="read-only")
+            self.assertEqual(init["DSH_PERMISSION_MODE"], "read-only")
+            readonly_payload = init
+            self.assertNotEqual(readonly["task_id"], writable["task_id"])
+            warm, init = inspect()
+            self.assertEqual(init["DSH_PERMISSION_MODE"], "read-only")
+            self.assertEqual(warm["session_id"], readonly["session_id"])
+            self.assertNotEqual(warm["task_id"], readonly["task_id"])
+            readonly_status, err_readonly = client.call_tool(
+                "dsh_manage",
+                {"action": "status", "task_id": readonly["task_id"]},
+            )
+            self.assertFalse(err_readonly, readonly_status)
+            readonly_old_meta, readonly_old_body = _parse_header(readonly_status)
+            self.assertEqual(readonly_old_meta["task_id"], readonly["task_id"])
+            self.assertEqual(readonly_old_meta["status"], "completed")
+            self.assertEqual(json.loads(readonly_old_body), readonly_payload)
+            report, error = client.call_tool("dsh_run", {"task": "CHECK", **session})
+            self.assertFalse(error, report)
+            self.assertIn("ECHO(resumed):CHECK|HIST=INSPECT_INIT,INSPECT_INIT,INSPECT_INIT,CHECK", report)
+            _, init = inspect(cwd=str(self.tmp_path))
+            self.assertEqual(Path(init["params"]["cwd"]), self.tmp_path.resolve())
+            _, init = inspect(mode="workspace-write")
+            self.assertEqual(init["DSH_PERMISSION_MODE"], "workspace-write")
+            self.assertEqual(Path(init["params"]["cwd"]), self.tmp_path.resolve())
+            baseline = init["argv"]
+            _, init = inspect(add_dirs=[str(REPO_ROOT)])
+            self.assertEqual(init["argv"].count("--patch"), baseline.count("--patch") + 1)
+            _, init = inspect(add_dirs=[])
+            self.assertEqual(init["argv"], baseline)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_wait_after_warm_worker_eviction(self) -> None:
+        client = self._new_client()
+        ids: list[str] = []
+        blocks: list[str] = []
+        try:
+            # 并发 spawn MAX_WARM_WORKERS + 2 个只读任务，强制拉起多个独立进程以触发温进程上限淘汰
+            total = mcp_server.MAX_WARM_WORKERS + 2
+            for i in range(total):
+                spawned, err = client.call_tool("dsh_spawn", {"task": "SLOW:1.5", "mode": "read-only"})
+                self.assertFalse(err, spawned)
+                meta, _ = _parse_header(spawned)
+                ids.append(meta["task_id"])
+            waited, err = client.call_tool("dsh_wait", {"task_ids": ids, "wait_all": True, "timeout_sec": 30})
+            self.assertFalse(err, waited)
+            blocks, pending = _parse_wait_blocks(waited)
+            self.assertEqual(len(blocks), total)
+            self.assertEqual(pending, [])
+
+            # 触发一次新任务（不同 effort 以触发 _launch 中的 _prune_idle_locked 淘汰最早的温进程）
+            extra, err = client.call_tool(
+                "dsh_run", {"task": "TRIGGER_PRUNE", "mode": "read-only", "reasoning_effort": "max"}
+            )
+            self.assertFalse(err, extra)
+
+            active, _ = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertNotIn(ids[0], [item["task_id"] for item in json.loads(active)])
+            results, err = client.call_tool("dsh_wait", {"task_ids": ids, "wait_all": True})
+            self.assertFalse(err, results)
+            result_blocks, pending = _parse_wait_blocks(results)
+            self.assertEqual(pending, [])
+            self.assertEqual(result_blocks, blocks)
+            short, _ = client.call_tool("dsh_wait", {"task_ids": ids[:1], "max_final_chars": 4})
+            short_blocks, short_pending = _parse_wait_blocks(short)
+            self.assertEqual(short_pending, [])
+            self.assertEqual(len(short_blocks), 1)
+            self.assertIn("ECHO\n\n[truncated:", short_blocks[0])
+            status, err = client.call_tool("dsh_manage", {"action": "status", "task_id": ids[0]})
+            self.assertFalse(err, status)
+            self.assertEqual(status, blocks[0])
+            first, _ = _parse_header(status)
+            resumed, err = client.call_tool("dsh_run", {"session_id": first["session_id"], "task": "NEXT"})
+            self.assertFalse(err, resumed)
+            self.assertIn("mode=read-only", resumed)
+            self.assertIn("ECHO(resumed):NEXT|HIST=SLOW:1.5,NEXT", resumed)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_wait_all_early_return_on_interrupt_with_pending_and_timing(self) -> None:
+        client = self._new_client()
+        try:
+            approval_report, err = client.call_tool("dsh_spawn", {"task": "TRIGGER_APPROVAL"})
+            self.assertFalse(err, approval_report)
+            approval_meta, _ = _parse_header(approval_report)
+
+            slow_report, err = client.call_tool("dsh_spawn", {"task": "SLOW:5", "mode": "read-only"})
+            self.assertFalse(err, slow_report)
+            slow_meta, _ = _parse_header(slow_report)
+            self.assertEqual(slow_meta["status"], "running")
+            self.assertNotEqual(approval_meta["task_id"], slow_meta["task_id"])
+
+            started = time.monotonic()
+            waited, err = client.call_tool(
+                "dsh_wait",
+                {
+                    "task_ids": [approval_meta["task_id"], slow_meta["task_id"]],
+                    "wait_all": True,
+                    "timeout_sec": 30,
+                },
+            )
+            wait_elapsed = time.monotonic() - started
+            self.assertFalse(err, waited)
+            self.assertLess(wait_elapsed, 3.0)
+
+            blocks, pending = _parse_wait_blocks(waited)
+            self.assertEqual(pending, [slow_meta["task_id"]])
+            self.assertEqual(len(blocks), 2)
+            by_id: dict[str, tuple[dict[str, str], str]] = {}
+            for block in blocks:
+                meta, body = _parse_header(block)
+                by_id[meta["task_id"]] = (meta, body)
+                self.assertIn("elapsed_sec", meta)
+                self.assertIn("last_event_age_sec", meta)
+                self.assertGreaterEqual(int(meta["elapsed_sec"]), 0)
+                self.assertGreaterEqual(int(meta["last_event_age_sec"]), 0)
+            self.assertEqual(by_id[approval_meta["task_id"]][0]["status"], "needs_approval")
+            self.assertEqual(by_id[slow_meta["task_id"]][0]["status"], "running")
+            self.assertNotIn(approval_meta["task_id"], pending)
+
+            listed, err = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertFalse(err, listed)
+            for item in json.loads(listed):
+                self.assertIn("elapsed_sec", item)
+                self.assertIn("last_event_age_sec", item)
+                self.assertGreaterEqual(int(item["elapsed_sec"]), 0)
+                self.assertGreaterEqual(int(item["last_event_age_sec"]), 0)
+
+            for task_id in (slow_meta["task_id"], approval_meta["task_id"]):
+                client.call_tool("dsh_manage", {"action": "cancel", "task_id": task_id})
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_cancel_notification_run_vs_wait(self) -> None:
+        client = self._new_client()
+
+        def dispatch(name: str, **args: Any) -> int:
+            client._id += 1
+            frame = {"jsonrpc": "2.0", "id": client._id, "method": "tools/call",
+                     "params": {"name": name, "arguments": args}}
+            assert client.proc.stdin
+            client.proc.stdin.write((json.dumps(frame) + "\n").encode())
+            client.proc.stdin.flush()
+            return client._id
+
+        try:
+            req = dispatch("dsh_run", task="SLOW:2")
+            deadline = time.monotonic() + 3
+            while True:
+                items = json.loads(client.call_tool("dsh_manage", {"action": "list"})[0])
+                if items:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            tid = items[0]["task_id"]
+            client.notify("notifications/cancelled", {"requestId": req})
+            report, err = client.call_tool("dsh_wait", {"task_ids": [tid]})
+            self.assertFalse(err, report)
+            self.assertIn("status=cancelled", report)
+
+            report, _ = client.call_tool("dsh_spawn", {"task": "SLOW:0.5"})
+            tid = _parse_header(report)[0]["task_id"]
+            req = dispatch("dsh_wait", task_ids=[tid])
+            time.sleep(0.1)
+            client.notify("notifications/cancelled", {"requestId": req})
+            report, err = client.call_tool("dsh_wait", {"task_ids": [tid]})
+            self.assertFalse(err, report)
+            self.assertIn("status=completed", report)
+            self.assertIn("ECHO(fresh):SLOW:0.5", report)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_periodic_cleanup_preserves_interactive_task(self) -> None:
+        with patch.object(mcp_server, "CLEANUP_INTERVAL_SEC", 0.05):
+            manager = mcp_server.DshSubagentManager(
+                repo_root=REPO_ROOT, log_dir=self.log_dir, dsh_bin=str(self.mock_dsh), idle_ttl=0.1,
+            )
+            try:
+                question = manager.start_task(task="TRIGGER_QUESTION")
+                finished = manager.start_task(task="FAST", mode="read-only")
+                self.assertEqual(manager.wait_tasks([finished], timeout_sec=3)[0].status, "completed")
+                deadline = time.monotonic() + 3
+                while any(item["task_id"] == finished for item in manager.list_tasks()):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                self.assertEqual(manager.get_task(finished).status, "completed")
+                self.assertEqual(manager.get_worker(question).status, "needs_input")
+            finally:
+                manager.shutdown_all()
+            self.assertFalse(manager._cleaner.is_alive())
+
+    def test_single_writer_mutex_allows_parallel_readonly_only(self) -> None:
+        client = self._new_client()
+        try:
+            # 1) 启动一个写任务（默认 workspace-write）
+            w1, err_w1 = client.call_tool("dsh_spawn", {"task": "SLOW:1.5", "label": "writer1"})
+            self.assertFalse(err_w1, w1)
+            m_w1, _ = _parse_header(w1)
+
+            # 2) 写任务运行中，再派发写任务（dsh_spawn 与 dsh_run）必须被单写互斥锁拒绝
+            w2, err_w2 = client.call_tool("dsh_spawn", {"task": "SECOND_WRITE", "mode": "workspace-write"})
+            self.assertTrue(err_w2)
+            self.assertIn("写锁", w2)
+
+            w3, err_w3 = client.call_tool("dsh_run", {"task": "THIRD_WRITE", "mode": "danger-full-access"})
+            self.assertTrue(err_w3)
+            self.assertIn("写锁", w3)
+
+            # 3) 同时派发多个 read-only 与 role=recon/verify（即使默认 danger-full-access）必须放行并发
+            r1, err_r1 = client.call_tool("dsh_spawn", {"task": "RO_1", "mode": "read-only"})
+            r2, err_r2 = client.call_tool("dsh_spawn", {"task": "RO_2", "role": "recon"})
+            r3, err_r3 = client.call_tool("dsh_spawn", {"task": "RO_3", "role": "verify"})
+            self.assertFalse(err_r1, r1)
+            self.assertFalse(err_r2, r2)
+            self.assertFalse(err_r3, r3)
+            m_r1, _ = _parse_header(r1)
+            m_r2, _ = _parse_header(r2)
+            m_r3, _ = _parse_header(r3)
+            self.assertEqual(m_r2["mode"], "danger-full-access")
+            self.assertEqual(m_r3["mode"], "danger-full-access")
+
+            # 4) 等待全部完成，写锁释放后新的写任务必须成功
+            waited, err_wait = client.call_tool(
+                "dsh_wait",
+                {
+                    "task_ids": [m_w1["task_id"], m_r1["task_id"], m_r2["task_id"], m_r3["task_id"]],
+                    "wait_all": True,
+                    "timeout_sec": 30,
+                },
+            )
+            self.assertFalse(err_wait, waited)
+
+            w4, err_w4 = client.call_tool("dsh_run", {"task": "AFTER_UNLOCK", "mode": "workspace-write"})
+            self.assertFalse(err_w4, w4)
+            self.assertIn("ECHO(fresh):AFTER_UNLOCK", w4)
+
+            # 5) 写任务挂起在 needs_approval 时，写锁仍被占用；取消后释放
+            apr, err_apr = client.call_tool("dsh_run", {"task": "TRIGGER_APPROVAL", "mode": "workspace-write"})
+            self.assertFalse(err_apr, apr)
+            m_apr, _ = _parse_header(apr)
+            self.assertEqual(m_apr["status"], "needs_approval")
+
+            blocked, err_blk = client.call_tool("dsh_spawn", {"task": "BLOCKED_BY_APPROVAL"})
+            self.assertTrue(err_blk)
+            self.assertIn("写锁", blocked)
+
+            client.call_tool("dsh_manage", {"action": "cancel", "task_id": m_apr["task_id"]})
+            w5, err_w5 = client.call_tool("dsh_run", {"task": "AFTER_CANCEL"})
+            self.assertFalse(err_w5, w5)
+            self.assertIn("ECHO(fresh):AFTER_CANCEL", w5)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_token_breakdown_telemetry_report_md_and_dsh_changes(self) -> None:
+        client = self._new_client()
+        try:
+            report, err = client.call_tool("dsh_run", {"task": "RICH_TELEMETRY_AND_PATCH"})
+            self.assertFalse(err, report)
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["status"], "completed")
+            self.assertEqual(meta["phase"], "completed")
+            self.assertEqual(meta["steps"], "2")
+            self.assertEqual(meta["tool_calls"], "6")
+            self.assertEqual(meta["read"], "4")
+            self.assertEqual(meta["write"], "2")
+            self.assertEqual(meta["files_modified"], "2")
+            self.assertEqual(meta["tokens"], "140800")
+            self.assertEqual(meta["uncached_in"], "12000")
+            self.assertEqual(meta["cache_read"], "128000")
+            self.assertEqual(meta["out"], "800")
+            self.assertEqual(meta["peak_ctx"], "90000")
+            self.assertEqual(meta["compactions"], "1")
+            self.assertIn("report", meta)
+            self.assertIn("自然语言最终汇报", body)
+
+            # 独立 .report.md 文件落盘且内容干净
+            report_file = Path(meta["report"])
+            self.assertTrue(report_file.exists())
+            self.assertIn("自然语言最终汇报", report_file.read_text(encoding="utf-8"))
+
+            # max_final_chars 截断应指向 .report.md
+            short_status, err_s = client.call_tool(
+                "dsh_wait", {"task_ids": [meta["task_id"]], "max_final_chars": 8}
+            )
+            self.assertFalse(err_s, short_status)
+            self.assertIn(".report.md", short_status)
+
+            # list 中应包含读写重复统计与 usage 细分
+            listed, err_l = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertFalse(err_l, listed)
+            items = json.loads(listed)
+            self.assertEqual(len(items), 1)
+            item = items[0]
+            self.assertEqual(item["unique_files_read"], 2)
+            self.assertEqual(item["duplicate_reads"], 2)
+            self.assertEqual(item["files_modified"], 2)
+            self.assertEqual(item["usage"]["cache_read_tokens"], 128000)
+            self.assertEqual(item["usage"]["uncached_input_tokens"], 12000)
+            self.assertEqual(item["usage"]["peak_context_tokens"], 90000)
+            self.assertEqual(item["usage"]["compactions"], 1)
+            self.assertEqual(item["usage"]["prunes"], 1)
+
+            # dsh_changes summary：仅包含成功的 2 个文件，不含失败的 failed_file.gd
+            summary_raw, err_c = client.call_tool(
+                "dsh_changes", {"task_id": meta["task_id"], "detail": "summary"}
+            )
+            self.assertFalse(err_c, summary_raw)
+            summary = json.loads(summary_raw)
+            self.assertEqual(summary["file_count"], 2)
+            self.assertTrue(summary["persistence_touched"])
+            self.assertTrue(summary["public_api_touched"])
+            by_path = {f["path"]: f for f in summary["files"]}
+            self.assertIn("src/domain/state/potion_payload.gd", by_path)
+            self.assertIn("src/domain/state/item_stack.gd", by_path)
+            self.assertNotIn("src/domain/failed_file.gd", by_path)
+            self.assertIn("PotionPayload", by_path["src/domain/state/potion_payload.gd"]["symbols_added"])
+            self.assertIn("to_data", by_path["src/domain/state/potion_payload.gd"]["symbols_added"])
+            self.assertIn("stack_key", by_path["src/domain/state/item_stack.gd"]["symbols_modified"])
+
+            # dsh_changes diff 按符号精准过滤：只返回 stack_key，不含 _helper
+            diff_raw, err_d = client.call_tool(
+                "dsh_changes",
+                {
+                    "task_id": meta["task_id"],
+                    "detail": "diff",
+                    "path": "item_stack.gd",
+                    "symbol": "stack_key",
+                },
+            )
+            self.assertFalse(err_d, diff_raw)
+            self.assertIn("potion_tag", diff_raw)
+            self.assertNotIn("_helper", diff_raw)
+
+            # 续跑同一会话归档旧任务后，旧 task_id 仍可查 dsh_changes
+            next_rep, err_n = client.call_tool(
+                "dsh_run", {"task": "FOLLOWUP", "session_id": meta["session_id"]}
+            )
+            self.assertFalse(err_n, next_rep)
+            archived_summary_raw, err_as = client.call_tool(
+                "dsh_changes", {"task_id": meta["task_id"], "detail": "summary"}
+            )
+            self.assertFalse(err_as, archived_summary_raw)
+            self.assertEqual(json.loads(archived_summary_raw)["file_count"], 2)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_manage_poll_cooldown_blocks_high_frequency_polling(self) -> None:
+        client = self._new_client(extra_args=["--poll-cooldown", "60"])
+        try:
+            r1, err1 = client.call_tool("dsh_spawn", {"task": "SLOW:2.0", "mode": "read-only"})
+            self.assertFalse(err1, r1)
+            tid = _parse_header(r1)[0]["task_id"]
+
+            # 首次 list / status 放行
+            first_list, err_l1 = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertFalse(err_l1, first_list)
+            self.assertEqual(len(json.loads(first_list)), 1)
+
+            # 冷却期内第二次 list 被拦截并引导走阻塞 dsh_wait
+            second_list, err_l2 = client.call_tool("dsh_manage", {"action": "list"})
+            self.assertFalse(err_l2, second_list)
+            self.assertIn("轮询冷却中", second_list)
+            self.assertIn("dsh_wait", second_list)
+
+            # 首次 status 放行，冷却期内第二次 status 被拦截
+            first_st, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
+            self.assertIn(f"task_id={tid}", first_st)
+            second_st, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
+            self.assertIn("轮询冷却中", second_st)
+
+            # metrics 与 cancel 永远不受冷却限制
+            metrics_raw, err_m = client.call_tool("dsh_manage", {"action": "metrics"})
+            self.assertFalse(err_m, metrics_raw)
+            self.assertIn("write_lock", json.loads(metrics_raw))
+
+            cancelled, err_c = client.call_tool("dsh_manage", {"action": "cancel", "task_id": tid})
+            self.assertFalse(err_c, cancelled)
+            self.assertIn("status=cancelled", cancelled)
+
+            # 终态任务反复 status 永不触发冷却
+            st_done_1, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
+            st_done_2, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
+            self.assertIn("status=cancelled", st_done_1)
+            self.assertIn("status=cancelled", st_done_2)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_pool_separation_metrics_and_progress_notifications(self) -> None:
+        client = self._new_client(extra_args=["--progress-interval", "0.1"])
+        try:
+            # 1) 测试 notifications/progress 心跳（带 progressToken 调用 dsh_run）
+            client.notifications.clear()
+            rep, err = client.call_tool(
+                "dsh_run",
+                {"task": "SLOW:0.45", "mode": "read-only"},
+                meta={"progressToken": "prog-tok-1"},
+            )
+            self.assertFalse(err, rep)
+            self.assertIn("status=completed", rep)
+            prog_msgs = [
+                n for n in client.notifications if n.get("method") == "notifications/progress"
+            ]
+            self.assertGreaterEqual(len(prog_msgs), 1)
+            self.assertEqual(prog_msgs[0]["params"]["progressToken"], "prog-tok-1")
+            self.assertIn("phase=", prog_msgs[0]["params"]["message"])
+
+            # 2) 测试 wait 池阻塞期间，dispatch 池 (dsh_spawn) 与 control 池 (metrics) 仍能立刻响应
+            slow_rep, _ = client.call_tool("dsh_spawn", {"task": "SLOW:1.5", "mode": "read-only"})
+            slow_tid = _parse_header(slow_rep)[0]["task_id"]
+
+            wait_req_id = client.send_request_async(
+                "tools/call",
+                {"name": "dsh_wait", "arguments": {"task_ids": [slow_tid], "wait_all": True, "timeout_sec": 180}},
+            )
+            time.sleep(0.05)
+
+            # 并发发一个 dispatch (dsh_spawn) 和一个 control (dsh_manage metrics)
+            spawn_req_id = client.send_request_async(
+                "tools/call",
+                {"name": "dsh_spawn", "arguments": {"task": "FAST_PARALLEL", "mode": "read-only"}},
+            )
+            metrics_req_id = client.send_request_async(
+                "tools/call",
+                {"name": "dsh_manage", "arguments": {"action": "metrics"}},
+            )
+
+            received_order: list[int] = []
+            responses: dict[int, dict[str, Any]] = {}
+            while len(responses) < 3:
+                frame = client.read_frame()
+                if "id" in frame:
+                    rid = int(frame["id"])
+                    received_order.append(rid)
+                    responses[rid] = frame
+
+            # metrics 和 spawn 应在长等待 wait_req_id 完成前先返回
+            self.assertLess(received_order.index(metrics_req_id), received_order.index(wait_req_id))
+            self.assertLess(received_order.index(spawn_req_id), received_order.index(wait_req_id))
+
+            metrics = json.loads(responses[metrics_req_id]["result"]["content"][0]["text"])
+            self.assertGreaterEqual(metrics["active_by_pool"]["wait"], 1)
+            self.assertIn("max_queue_wait_ms", metrics)
+            self.assertFalse(metrics["write_lock"]["locked"])
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_role_presets_and_verbatim_default(self) -> None:
+        client = self._new_client()
+        try:
+            # 不传 role 时任务原文一字不改
+            raw_rep, err_raw = client.call_tool("dsh_run", {"task": "PLAIN_TASK", "mode": "read-only"})
+            self.assertFalse(err_raw, raw_rep)
+            _, raw_body = _parse_header(raw_rep)
+            self.assertEqual(raw_body.strip(), "ECHO(fresh):PLAIN_TASK|HIST=PLAIN_TASK")
+
+            # role=recon 默认 danger-full-access（免触发 Windows 沙箱 ACL）且附加英文思考与汇报要求
+            rec_rep, err_rec = client.call_tool("dsh_run", {"task": "CHECK_API", "role": "recon"})
+            self.assertFalse(err_rec, rec_rep)
+            rec_meta, rec_body = _parse_header(rec_rep)
+            self.assertEqual(rec_meta["mode"], "danger-full-access")
+            self.assertIn("[Language & Reporting]", rec_body)
+            self.assertIn("strictly in English", rec_body)
+            self.assertIn("user-facing documentation", rec_body)
+            self.assertIn("path:line", rec_body)
+
+            # role=implement 与 role=verify 均默认 danger-full-access
+            imp_rep, err_imp = client.call_tool("dsh_run", {"task": "IMPL_X", "role": "implement"})
+            self.assertFalse(err_imp, imp_rep)
+            imp_meta, imp_body = _parse_header(imp_rep)
+            self.assertEqual(imp_meta["mode"], "danger-full-access")
+            self.assertIn("strictly in English", imp_body)
+            self.assertNotIn("tracked automatically", imp_body)
+            self.assertNotIn("do not list raw file paths", imp_body)
+            self.assertNotIn("restate implementation details", imp_body)
+            self.assertIn(
+                "Concisely summarize: (1) core changes and public API impact; "
+                "(2) verification/test results; (3) remaining risks or blockers.",
+                imp_body,
+            )
+
+            ver_rep, err_ver = client.call_tool("dsh_run", {"task": "RUN_TESTS", "role": "verify"})
+            self.assertFalse(err_ver, ver_rep)
+            ver_meta, ver_body = _parse_header(ver_rep)
+            self.assertEqual(ver_meta["mode"], "danger-full-access")
+            self.assertIn("strictly in English", ver_body)
+            self.assertIn("pass/fail counts", ver_body)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_anti_recursion_guard(self) -> None:
+        client = self._new_client(extra_env={"DSH_SUBAGENT_ACTIVE": "1"})
+        try:
+            text, is_err = client.call_tool("dsh_run", {"task": "anything"})
+            self.assertTrue(is_err)
+            self.assertIn("递归", text)
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_idle_process_reuse_across_new_sessions(self) -> None:
+        client = self._new_client()
+        try:
+            r1, err1 = client.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only"})
+            self.assertFalse(err1, r1)
+            m1, b1 = _parse_header(r1)
+            pid1 = json.loads(b1)["pid"]
+
+            # 全新 session_id + 相同配置应直接复用同一子进程 PID（零冷启动）
+            r2, err2 = client.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only"})
+            self.assertFalse(err2, r2)
+            m2, b2 = _parse_header(r2)
+            pid2 = json.loads(b2)["pid"]
+            self.assertNotEqual(m1["session_id"], m2["session_id"])
+            self.assertEqual(pid1, pid2)
+
+            # 不同 reasoning_effort 不能复用该进程，必须启动新进程
+            r3, err3 = client.call_tool(
+                "dsh_run", {"task": "INSPECT_INIT", "mode": "read-only", "reasoning_effort": "max"}
+            )
+            self.assertFalse(err3, r3)
+            _, b3 = _parse_header(r3)
+            pid3 = json.loads(b3)["pid"]
+            self.assertNotEqual(pid3, pid1)
+
+            # 两个独立任务各自拥有独立且完整落盘的日志文件
+            self.assertNotEqual(m1["log"], m2["log"])
+            self.assertTrue(Path(m1["log"]).exists())
+            self.assertTrue(Path(m2["log"]).exists())
+            self.assertIn("INTERNAL_COT_", Path(m2["log"]).read_text(encoding="utf-8"))
+        finally:
+            self.assertEqual(client.close(), 0)
+
+    def test_unwrap_dsh_cmd_wrapper(self) -> None:
+        fake_root = self.tmp_path / "dsh_app"
+        exe = fake_root / "DeepSeek Harness.exe"
+        cli = fake_root / "resources" / "app.asar" / "dsh" / "node_modules" / "@deepseek-ai" / "dsh-desktop-host" / "lib" / "cli.js"
+        cmd_file = fake_root / "resources" / "runtime" / "cli" / "bin" / "dsh.cmd"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cmd_file.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        cli.write_text("// cli\n", encoding="utf-8")
+        cmd_file.write_text(
+            '@echo off\n'
+            'set "ELECTRON_RUN_AS_NODE=1"\n'
+            '"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals '
+            '"%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*\n',
+            encoding="utf-8",
+        )
+        unwrapped = mcp_server._unwrap_dsh_cmd(str(cmd_file))
+        if os.name == "nt":
+            self.assertIsNotNone(unwrapped)
+            assert unwrapped is not None
+            argv, extra_env = unwrapped
+            self.assertEqual(Path(argv[0]), exe.resolve())
+            self.assertEqual(argv[1], "--expose-internals")
+            self.assertEqual(Path(argv[2]), cli.resolve())
+            self.assertEqual(extra_env, {"ELECTRON_RUN_AS_NODE": "1"})
+
+    def test_launch_from_subdir_with_relative_path(self) -> None:
+        sub_dir = REPO_ROOT / "logs"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        rel_server = os.path.relpath(str(MCP_SERVER), str(sub_dir))
+        env = os.environ.copy()
+        env["MOCK_DSH_STATE_FILE"] = str(self.state_file)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                rel_server,
+                "--dsh-bin",
+                str(self.mock_dsh),
+                "--log-dir",
+                str(self.log_dir),
+            ],
+            cwd=str(sub_dir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(
+                (
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {"protocolVersion": "2025-03-26", "capabilities": {}},
+                    })
+                    + "\n"
+                ).encode("utf-8")
+            )
+            proc.stdin.flush()
+            init_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "dsh-subagent")
+
+            proc.stdin.write(
+                (json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8")
+            )
+            proc.stdin.write(
+                (
+                    json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "dsh_run",
+                            "arguments": {"task": "INSPECT_INIT", "mode": "read-only"},
+                        },
+                    })
+                    + "\n"
+                ).encode("utf-8")
+            )
+            proc.stdin.flush()
+            call_resp = json.loads(proc.stdout.readline().decode("utf-8"))
+            result = call_resp["result"]
+            self.assertFalse(result.get("isError", False))
+            meta, body = _parse_header(result["content"][0]["text"])
+            self.assertEqual(meta["status"], "completed")
+            self.assertEqual(json.loads(body)["DSH_PERMISSION_MODE"], "read-only")
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=10), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+
+if __name__ == "__main__":
+    unittest.main()

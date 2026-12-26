@@ -1,0 +1,13 @@
+# DeepSeek Harness SDK 子代理轻量补丁（与 opencode_go_flash_max.yml 搭配使用）：
+# 关闭无关桌面/Office 推荐插件与 5s MCP 启动等待，加快冷启动并精简系统提示词。
+- id: sdk-jsonrpc-server
+  config:
+    maxTokensAsSuccess: true
+    startupWaitMs: 0
+- id: tool-plugin-manager
+  disabled: true
+- id: action-cards
+  config:
+    enabled: false
+- id: skill-office
+  disabled: true

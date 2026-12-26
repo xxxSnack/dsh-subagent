@@ -1,0 +1,27 @@
+# DeepSeek Harness headless 配置覆盖：
+# 强制使用 opencode-go 供应商、deepseek-v4.1-flash 模型、reasoningEffort=low，
+# 并启用本地凭据存储以读取本机 $DSH_HOME/.credentials.yaml 中的 OPENCODE_GO_API_KEY。
+# 严禁在此文件中写入任何明文 API Key 或 Token。
+- id: credentials
+  name: "@deepseek-ai/dsh-credentials-local"
+  disabled: false
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+    reasoningEffort: low
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      opencode-go:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        models:
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
+            contextWindow: 500000
+            maxTokens: 100000
+            input:
+              - text
+              - image
