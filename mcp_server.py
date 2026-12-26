@@ -337,8 +337,14 @@ ANTI_RECURSION_ENV = "DSH_SUBAGENT_ACTIVE"
 
 def _log_diag(msg: str) -> None:
     try:
-        sys.stderr.write(f"[dsh-mcp] {msg}\n")
-        sys.stderr.flush()
+        raw = f"[dsh-mcp] {msg}\n".encode("utf-8", errors="replace")
+        buf = getattr(sys.stderr, "buffer", None)
+        if buf is not None:
+            buf.write(raw)
+            buf.flush()
+        else:
+            sys.stderr.write(f"[dsh-mcp] {msg}\n")
+            sys.stderr.flush()
     except OSError:
         pass
 

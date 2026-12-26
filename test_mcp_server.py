@@ -40,16 +40,17 @@ STDOUT_LOCK = threading.Lock()
 
 
 def send(obj):
+    raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
     with STDOUT_LOCK:
-        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
 
 
 def read_frame():
-    line = sys.stdin.readline()
-    if not line:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
         return None
-    line = line.strip()
+    line = raw.decode("utf-8", errors="replace").strip()
     if not line:
         return {}
     return json.loads(line)
