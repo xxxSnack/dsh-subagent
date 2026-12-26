@@ -116,7 +116,7 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 
 ## 模式（`agent_mode`）与思考强度（`reasoning_effort`）规范
 
-服务端通过 `--patch` 注入不同预设，支持三种运行模式与四档思考强度（`low` / `medium` / `high` / `max`）：
+服务端通过 `--patch` 注入不同预设，支持三种运行模式与三档思考强度（`low` / `high` / `max`）：
 
 | `agent_mode` | 对应补丁 | 定位与适用场景 |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 **推荐组合策略**：
 
 1. **80% 日常编码 / 修复明确 Bug**：`agent_mode="minimal"` + `reasoning_effort="low"`
-2. **陌生仓库深度排查 / 跨模块追踪**：先用 `minimal`（需查外部资料用 `standard`）+ `reasoning_effort="max"` 摸清调用链，再复用同一 `session_id` 切回 `reasoning_effort="low"` 落地修改
+2. **陌生仓库深度排查 / 跨模块追踪**：先用 `minimal`（需查外部资料用 `standard`）+ `reasoning_effort="max"` 摸清调用链并产出报告，再另起干净的 `minimal` + `reasoning_effort="low"` 新会话落地修改
 3. **大规模批处理 / 数据聚合**：`agent_mode="ptc"` + `reasoning_effort="low"`
 
 > 同一 `session_id` 续跑时不允许切换 `agent_mode`（`session_id` 已内嵌模式标识），需要更换模式请新建会话。

@@ -214,19 +214,23 @@ SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INSTRUCTIONS = (
     "dsh-subagent delegates focused tasks to local DeepSeek Harness (`dsh --profile sdk-preset`) workers.\n"
+    "- When to delegate: keep planning, architecture decisions, routine edits, and final verification in the main model; "
+    "delegate only when explicitly requested or for large, independently verifiable batches that save context. "
+    "Never pass secrets/private data or invoke `dsh` via terminal. If an issue remains unresolved after 2 rounds, take over.\n"
     "- agent_mode: default `minimal` (local coding/bugfixes); use `standard` only for external docs/skills/web; "
     "use `ptc` only for 50+ file batch ops or large log aggregation (do not switch `mode` mid-session on `ptc`). "
     "Never change `agent_mode` when resuming a `session_id`.\n"
-    "- reasoning_effort: default `low` (routine coding/PTC); use `max` for unfamiliar repos or cross-module tracing, "
-    "then resume the same `session_id` with `low` to implement.\n"
-    "- Concurrency: strict single-writer mutex allows at most 1 active write task; `mode='read-only'` and "
-    "`role='recon'|'verify'` run concurrently alongside a writer.\n"
-    "- Waiting: prefer `dsh_run` for single tasks and blocking `dsh_wait` for spawned tasks (stop when `pending_task_ids` is empty). "
-    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while tasks are running.\n"
+    "- reasoning_effort: `low` (default for routine coding/bugfixes/PTC), `high`, or `max` (unfamiliar repos / cross-module tracing). "
+    "After a `max` investigation produces a concise report, start a clean new `minimal` + `low` session to implement changes.\n"
+    "- Concurrency & permissions: default `mode='danger-full-access'` (scoped via prompt + verified via `dsh_changes`/git); "
+    "strict single-writer mutex allows at most 1 active write task, while `mode='read-only'` and `role='recon'|'verify'` run concurrently.\n"
+    "- Waiting & approvals: prefer `dsh_run` for single tasks and blocking `dsh_wait` for spawned tasks (stop when `pending_task_ids` is empty; "
+    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). For tasks >3 min over stdio without SSE, spawn and use host timers instead of polling. "
+    "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
     "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
-    "handle `needs_approval`/`needs_input` pauses via `dsh_approve`/`dsh_answer`; "
     "use `dsh_manage(action='trace')` for bounded high-signal `.jsonl` trace reads (bypasses cooldown) and "
-    "`dsh_manage(action='compact')` to run `/compact` via `session/query` on an alive idle/completed/failed worker."
+    "`dsh_manage(action='compact')` to run `/compact` via `session/query` on an alive idle/completed/failed worker.\n"
+    "- Dispatch template (write prompts in English): Goal / Scope (absolute cwd, allowed paths, exclusions) / Contract (interfaces, edge cases) / Checks (commands & criteria) / Report."
 )
 MANAGE_ACTIONS = ("list", "status", "cancel", "cancel_all", "metrics", "trace", "compact")
 TRACE_MODES = ("tail", "outline")
@@ -255,15 +259,15 @@ AGENT_MODE_SCHEMA = {
         "ptc=特种批处理（仅50+文件批量改造、大日志过滤聚合时使用，中途禁止切换权限）。续跑沿用原模式。"
     ),
 }
-REASONING_EFFORTS = ("low", "medium", "high", "max")
+REASONING_EFFORTS = ("low", "high", "max")
 DEFAULT_REASONING_EFFORT = "low"
 REASONING_EFFORT_SCHEMA = {
     "type": "string",
     "enum": list(REASONING_EFFORTS),
     "description": (
-        "思考等级（新任务默认 low）："
+        "思考等级（新任务默认 low，支持 low/high/max）："
         "low=80%日常编码/修明确Bug/PTC批处理；"
-        "max=陌生仓库深度排查/跨模块追踪/查资料（摸清调用链后可同 session_id 续跑切回 low 落地）。"
+        "max=陌生仓库深度排查/跨模块追踪/查资料（调研出报告后建议另起干净的 minimal+low 新会话落地编码）。"
     ),
 }
 VALID_ROLES = ("recon", "implement", "verify")
@@ -860,25 +864,6 @@ class FileChangeRecord:
     added: int = 0
     removed: int = 0
     diffs: list[str] = field(default_factory=list)
-    _cached_summary: dict[str, Any] | None = field(default=None, repr=False, compare=False)
-
-    def invalidate_cache(self) -> None:
-        self._cached_summary = None
-
-    def to_summary(self) -> dict[str, Any]:
-        if self._cached_summary is None:
-            combined = "\n".join(self.diffs)
-            sym_add, sym_mod, sym_rem = _extract_symbols_from_diff(self.path, combined)
-            self._cached_summary = {
-                "path": self.path,
-                "action": self.action,
-                "added": self.added,
-                "removed": self.removed,
-                "symbols_added": sym_add,
-                "symbols_modified": sym_mod,
-                "symbols_removed": sym_rem,
-            }
-        return dict(self._cached_summary)
 
 
 @dataclass(frozen=True)
@@ -1268,7 +1253,7 @@ class TaskChanges:
 
 
 class LazyTaskChanges:
-    """线程安全的惰性变更视图：归档时仅持有轻量不可变快照，首次访问时在外部锁下物化并缓存。"""
+    """同一版本的变更在查询和归档间共享，首次解析仅持有视图自身的锁。"""
 
     def __init__(self, snapshot: ChangesSnapshot) -> None:
         self._snapshot = snapshot
@@ -1347,6 +1332,12 @@ class TaskReport:
                 f"\n\n[truncated: 仅展示前 {max_final_chars} 字符，完整结果见 {target}]"
             )
         return f"{self.header}\n---\n{body}"
+
+
+class _SessionCloseTimeout(TimeoutError):
+    def __init__(self, response: Future[Any]) -> None:
+        super().__init__("等待 session/close 确认超时")
+        self.response = response
 
 
 class DshCompanionHost:
@@ -1512,7 +1503,12 @@ class DshCompanionHost:
                 self._pending_rpcs.pop(rpc_id, None)
             raise
 
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError as exc:
+            if method == "session/close":
+                raise _SessionCloseTimeout(fut) from exc
+            raise
 
     def cancel_session(self, session_id: str, timeout: float = 10.0) -> dict[str, Any]:
         if not self.is_alive():
@@ -1704,6 +1700,7 @@ class DshSdkWorker:
         self.dsh_extra_env = dict(dsh_extra_env or {})
         self._on_state_change = on_state_change
         self._host = host
+        self._pending_close: Future[Any] | None = None
         self.sessions_served: int = 1
         self._served_session_ids: set[str] = {session_id}
 
@@ -1720,6 +1717,7 @@ class DshSdkWorker:
         self.last_write_at: float | None = None
         self._pending_writes: dict[str, list[dict[str, Any]]] = {}
         self._file_changes: dict[str, FileChangeRecord] = {}
+        self._changes_cache: LazyTaskChanges | None = None
         self._workspace_paths: set[str] = set()
         self._diff_bytes: int = 0
         self._diff_truncated: bool = False
@@ -1982,6 +1980,7 @@ class DshSdkWorker:
             self.last_write_at = None
             self._pending_writes.clear()
             self._file_changes.clear()
+            self._changes_cache = None
             self._workspace_paths.clear()
             self._diff_bytes = 0
             self._diff_truncated = False
@@ -2033,7 +2032,7 @@ class DshSdkWorker:
                     self._diff_bytes += encoded_len
                 else:
                     self._diff_truncated = True
-            rec.invalidate_cache()
+            self._changes_cache = None
 
     def _flush_pending_writes_locked(self) -> None:
         if not self._pending_writes:
@@ -2145,6 +2144,7 @@ class DshSdkWorker:
             self._commit_write_records_locked(missing)
             if self.mode in WRITE_MODES and (after is None or any("diff" not in r for r in missing)):
                 self._diff_truncated = True
+                self._changes_cache = None
             self.pending_request = None
             self.status = self.phase = "failed" if failure is not None else "completed"
             if failure is not None:
@@ -2252,10 +2252,43 @@ class DshSdkWorker:
             except Exception:
                 pass
 
-    def close(self, graceful: bool = True) -> None:
+    def _close_companion_session(self) -> bool:
+        assert self._host is not None
+        if self._host.is_alive():
+            try:
+                # Companion 在释放句柄前就移除会话。超时后复用原响应，不能靠再次 close 确认。
+                if self._pending_close is not None:
+                    if not self._pending_close.done():
+                        return False
+                    response, self._pending_close = self._pending_close, None
+                    result = response.result()
+                else:
+                    result = self._host.close_session(self.session_id)
+                if result.get("closed") is True:
+                    return True
+            except _SessionCloseTimeout as exc:
+                self._pending_close = exc.response
+            except Exception:
+                pass
+        # Host 在开始关闭时就会设置 _closed，进程退出前不能据此释放写锁。
+        return self._host._proc is None or self._host._proc.poll() is not None
+
+    def stop_for_cancel(self) -> bool:
+        if self.is_companion and self._pending_close is None:
+            self.cancel_turn()
+        if not self.closed:
+            return self.close()
+        # 上次本地清理已完成，但远端关闭未确认。重试时不重复关闭日志和管道。
+        if self._host is not None:
+            return self._close_companion_session()
+        if self._proc is not None:
+            _kill_process_tree(self._proc)
+        return self._proc is None or self._proc.poll() is not None
+
+    def close(self, graceful: bool = True) -> bool:
         with self.cond:
             if self.closed:
-                return
+                return False
             self.closed = True
             req = self.pending_request
             self.pending_request = None
@@ -2279,11 +2312,7 @@ class DshSdkWorker:
                 except OSError:
                     pass
             self._host.detach(self.session_id, self)
-            if graceful and self._host.is_alive():
-                try:
-                    self._host.close_session(self.session_id)
-                except Exception:
-                    pass
+            stopped = graceful and self._close_companion_session()
             with self._log_lock:
                 try:
                     if not self._log_fp.closed:
@@ -2291,7 +2320,7 @@ class DshSdkWorker:
                         self._log_fp.close()
                 except OSError:
                     pass
-            return
+            return stopped
 
         if req is not None and self._proc is not None and self._proc.poll() is None:
             try:
@@ -2364,6 +2393,7 @@ class DshSdkWorker:
             except OSError:
                 pass
             self._temp_patch_path = None
+        return self._proc is None or self._proc.poll() is not None
 
     def _rpc_call(
         self,
@@ -2699,7 +2729,9 @@ class DshSdkWorker:
             "last_event_age_sec": max(0, int(end - self.last_event_at)),
         }
 
-    def _changes_snapshot_locked(self) -> ChangesSnapshot:
+    def _changes_view_locked(self) -> LazyTaskChanges:
+        if self._changes_cache is not None:
+            return self._changes_cache
         records = tuple(
             FileChangeSnapshot(
                 path=r.path,
@@ -2711,16 +2743,18 @@ class DshSdkWorker:
             )
             for r in self._file_changes.values()
         )
-        return ChangesSnapshot(
+        snapshot = ChangesSnapshot(
             task_id=self.task_id,
             records=records,
             truncated_diff=self._diff_truncated,
         )
+        self._changes_cache = LazyTaskChanges(snapshot)
+        return self._changes_cache
 
     def changes_snapshot(self) -> TaskChanges:
         with self.cond:
-            snap = self._changes_snapshot_locked()
-        return TaskChanges.from_snapshot(snap)
+            view = self._changes_view_locked()
+        return view.materialize()
 
     def progress_brief(self) -> tuple[int, str]:
         with self.cond:
@@ -2818,9 +2852,7 @@ class DshSdkWorker:
                 else ""
             )
             rel_stderr = _format_path_for_repo(self.stderr_log_path, self.repo_root)
-            changes_snap = self._changes_snapshot_locked() if include_changes else None
-
-        changes = LazyTaskChanges(changes_snap) if changes_snap is not None else None
+            changes = self._changes_view_locked() if include_changes else None
 
         token_parts: list[str] = []
         if has_tokens:
@@ -2904,6 +2936,13 @@ class DshSdkWorker:
         )
 
 
+@dataclass
+class _Cancellation:
+    worker: DshSdkWorker
+    report: TaskReport
+    retryable: bool = False
+
+
 class DshSubagentManager:
     """管理所有活跃与可复用的 DshSdkWorker（默认优先复用单个常驻 DshCompanionHost）。"""
 
@@ -2928,6 +2967,7 @@ class DshSubagentManager:
         self._session_index: dict[str, str] = {}
         self._starting: set[str] = set()
         self._starting_write_sid: str | None = None
+        self._cancelling: dict[str, _Cancellation] = {}
         self._results: dict[str, tuple[float, TaskReport]] = {}
         self._companion_lock = threading.Lock()
         self._companion: DshCompanionHost | None = None
@@ -2994,6 +3034,9 @@ class DshSubagentManager:
     def _find_active_write_holder_locked(self) -> str | None:
         if self._starting_write_sid is not None:
             return f"session={self._starting_write_sid}(starting)"
+        for tid, pending in self._cancelling.items():
+            if pending.worker.is_write_task:
+                return f"{tid}(cancelling)"
         for worker in self._workers.values():
             if worker.is_write_task and worker.status not in TERMINAL_STATUSES:
                 return f"{worker.task_id}(status={worker.status}, mode={worker.mode})"
@@ -3106,6 +3149,8 @@ class DshSubagentManager:
         acquired_write_slot = False
         # 原子检查会话启动权与全局单写互斥锁，避免并发修改交叉污染工作区。
         with self._lock:
+            if any(c.worker.session_id == sid for c in self._cancelling.values()):
+                raise RuntimeError(f"会话 {sid} 正在取消，后端关闭前无法续跑。")
             if sid in self._starting:
                 raise RuntimeError(f"会话 {sid} 正在启动或执行维护命令，请稍后重试或省略 session_id 新建会话。")
             self._prune_results_locked()
@@ -3429,8 +3474,6 @@ class DshSubagentManager:
     ) -> str:
         if detail not in {"summary", "diff"}:
             raise ValueError(f"非法 detail={detail!r}，仅支持 'summary' 或 'diff'。")
-        changes: TaskChanges | LazyTaskChanges | None = None
-        snapshot: ChangesSnapshot | None = None
         with self._lock:
             self._prune_results_locked()
             if task_id in self._results:
@@ -3439,19 +3482,11 @@ class DshSubagentManager:
             elif task_id in self._workers:
                 worker = self._workers[task_id]
                 with worker.cond:
-                    if worker.task_id == task_id:
-                        snapshot = worker._changes_snapshot_locked()
-                if snapshot is None:
-                    if task_id in self._results:
-                        report = self._results[task_id][1]
-                        changes = report.changes or TaskChanges(task_id=task_id, files=(), diffs_by_path=())
-                    else:
+                    if worker.task_id != task_id:
                         raise self._missing_task_error(task_id)
+                    changes = worker._changes_view_locked()
             else:
                 raise self._missing_task_error(task_id)
-        if snapshot is not None:
-            changes = TaskChanges.from_snapshot(snapshot)
-        assert changes is not None
         return changes.format_changes(
             detail=detail,
             path_filter=path,
@@ -3495,7 +3530,12 @@ class DshSubagentManager:
                     remaining <= 0
                     or interrupt.is_set()
                     or any(s in {"needs_approval", "needs_input"} for s in statuses)
-                    or ready(s in TERMINAL_STATUSES for s in statuses)
+                    # 取消通知后，等待者应能在返回时安全地派发下一项写任务。
+                    or ready(
+                        s in TERMINAL_STATUSES
+                        and (tid not in self._cancelling or self._cancelling[tid].retryable)
+                        for tid, s in zip(task_ids, statuses)
+                    )
                 ):
                     return [t.snapshot() if isinstance(t, DshSdkWorker) else t for t in tasks]
                 wait_slice = remaining
@@ -3527,38 +3567,73 @@ class DshSubagentManager:
 
     def cancel_task(self, task_id: str) -> TaskReport:
         pending_report: tuple[Path, str] | None = None
-        with self._lock:
+        with self._state_cond:
+            # start_task 在发送 prompt 之前发布 Worker。避免先关闭会话、再发出旧 prompt。
+            while (starting := self._workers.get(task_id)) is not None:
+                if starting.status in TERMINAL_STATUSES or starting.session_id not in self._starting:
+                    break
+                self._state_cond.wait()
             worker = self._workers.get(task_id)
-            if worker is None:
-                if task_id in self._results:
-                    return self._results[task_id][1]
+            if worker is not None:
+                with worker.cond:
+                    if worker.status in TERMINAL_STATUSES:
+                        return worker.snapshot()
+                    worker._flush_pending_writes_locked()
+                    worker.status = "cancelled"
+                    worker.phase = "cancelled"
+                    worker.current_tool = None
+                    worker.inflight_tools.clear()
+                    worker.error = "已取消执行"
+                    worker.finished_at = time.monotonic()
+                    pending_report = worker._claim_report_write_locked()
+                    worker.cond.notify_all()
+                self._archive_locked(worker)
+                pending = _Cancellation(worker, self._results[task_id][1])
+                self._cancelling[task_id] = pending
+                self._state_cond.notify_all()
+            elif task_id in self._cancelling:
+                pending = self._cancelling[task_id]
+                if not pending.retryable:
+                    return pending.report
+                pending.retryable = False
+                worker = pending.worker
+            elif task_id in self._results:
+                return self._results[task_id][1]
+            else:
                 raise self._missing_task_error(task_id)
-            with worker.cond:
-                if worker.status in TERMINAL_STATUSES:
-                    return worker.snapshot()
-                worker._flush_pending_writes_locked()
-                worker.status = "cancelled"
-                worker.phase = "cancelled"
-                worker.current_tool = None
-                worker.inflight_tools.clear()
-                worker.error = "已取消执行"
-                worker.finished_at = time.monotonic()
-                pending_report = worker._claim_report_write_locked()
-                worker.cond.notify_all()
-            self._archive_locked(worker)
-            self._state_cond.notify_all()
-            report = self._results[task_id][1]
-        if pending_report is not None:
-            worker.write_report_file(pending_report)
-        if worker.is_companion:
-            worker.cancel_turn()
-        worker.close()
-        return report
+
+        # 归档可立即查询，但同一会话和写入资格要保留到后端确认停止。
+        stopped = False
+        try:
+            stopped = worker.stop_for_cancel()
+        finally:
+            with self._state_cond:
+                if stopped:
+                    del self._cancelling[task_id]
+                else:
+                    pending.retryable = True
+                self._state_cond.notify_all()
+            if pending_report is not None:
+                worker.write_report_file(pending_report)
+        if not stopped:
+            raise RuntimeError(f"未确认任务 {task_id} 后端已停止，仍保留占用。请重试取消该任务。")
+        return pending.report
 
     def cancel_all(self) -> int:
         with self._lock:
             ids = [tid for tid, w in self._workers.items() if w.status not in TERMINAL_STATUSES]
-        return sum(self.cancel_task(tid).status == "cancelled" for tid in ids)
+            ids.extend(tid for tid, pending in self._cancelling.items() if pending.retryable)
+        count = 0
+        failures: list[str] = []
+        for tid in ids:
+            try:
+                count += self.cancel_task(tid).status == "cancelled"
+            except RuntimeError as exc:
+                # 一个后端未确认关闭时，其他任务仍应收到取消指令。
+                failures.append(str(exc))
+        if failures:
+            raise RuntimeError("\n".join(failures))
+        return count
 
     def shutdown_all(self) -> None:
         self._stop.set()

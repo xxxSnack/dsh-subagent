@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -713,14 +714,12 @@ def _parse_wait_blocks(report: str) -> tuple[list[str], list[str]]:
 class McpServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_dir.cleanup)
         self.tmp_path = Path(self.tmp_dir.name)
         self.mock_dsh = self.tmp_path / "mock_sdk_dsh.py"
         self.mock_dsh.write_text(MOCK_SDK_DSH_CODE, encoding="utf-8")
         self.log_dir = self.tmp_path / "logs"
         self.state_file = self.tmp_path / "mock_state.json"
-
-    def tearDown(self) -> None:
-        self.tmp_dir.cleanup()
 
     def _new_client(
         self,
@@ -2335,16 +2334,16 @@ class McpServerTests(unittest.TestCase):
         )
         orig_extract = mcp_server._extract_symbols_from_diff
         try:
-            tid = manager.start_task(task="RICH_TELEMETRY_AND_PATCH")
-            rep = manager.wait_tasks([tid], timeout_sec=10)[0]
-            self.assertEqual(rep.status, "completed")
-            worker = manager.get_worker(tid)
-
-            # Verify both live worker path and archived LazyTaskChanges path run regex outside locks.
+            # Live and archived views share a cache, so exercise each cold path on a fresh turn.
             for label in ("live", "archived"):
+                tid = manager.start_task(task="RICH_TELEMETRY_AND_PATCH")
+                rep = manager.wait_tasks([tid], timeout_sec=10)[0]
+                self.assertEqual(rep.status, "completed")
+                worker = manager.get_worker(tid)
                 if label == "archived":
                     with manager._lock:
                         manager._archive_locked(worker)
+                    self.addCleanup(worker.close)
 
                 entered = threading.Event()
                 release = threading.Event()
@@ -2381,9 +2380,185 @@ class McpServerTests(unittest.TestCase):
                 self.assertFalse(t.is_alive(), f"{label}: get_changes thread hung")
                 self.assertEqual(errors, [])
                 self.assertEqual(json.loads(result_box[0])["file_count"], 2)
-            worker.close(graceful=True)
         finally:
             manager.shutdown_all()
+
+    def test_live_changes_share_cache_until_mutation_and_across_reuse(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT, log_dir=self.log_dir, dsh_bin=str(self.mock_dsh), use_companion=False,
+        )
+        self.addCleanup(manager.shutdown_all)
+        with patch.object(mcp_server, "_extract_symbols_from_diff", wraps=mcp_server._extract_symbols_from_diff) as extract:
+            tid = manager.start_task(task="RICH_TELEMETRY_AND_PATCH")
+            self.assertEqual(manager.wait_tasks([tid], timeout_sec=10)[0].status, "completed")
+            worker = manager.get_worker(tid)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(manager.get_changes, [tid] * 10))
+            self.assertEqual(len(set(results)), 1)
+            self.assertEqual(extract.call_count, 2)
+            self.assertEqual(worker.changes_snapshot().task_id, tid)
+            self.assertEqual(extract.call_count, 2)
+            with worker.cond:
+                worker._commit_write_records_locked([{
+                    "path": "later.py", "added": 1, "diff": "+def later(): pass\n",
+                }])
+            updated = manager.get_changes(tid)
+            self.assertEqual(json.loads(updated)["file_count"], 3)
+            self.assertIn("later.py", manager.get_changes(tid, detail="diff"))
+            self.assertEqual(extract.call_count, 5)
+
+            follow = manager.start_task(task="NEXT", session_id=worker.session_id)
+            self.assertIs(manager.get_worker(follow), worker)
+            self.assertEqual(manager.wait_tasks([follow], timeout_sec=10)[0].status, "completed")
+            self.assertEqual(json.loads(manager.get_changes(follow))["file_count"], 0)
+            self.assertEqual(manager.get_changes(tid), updated)
+            self.assertEqual(extract.call_count, 5)
+
+    def test_live_changes_refresh_after_workspace_scan(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT, log_dir=self.log_dir, dsh_bin=str(self.mock_dsh), use_companion=False,
+        )
+        self.addCleanup(manager.shutdown_all)
+        baseline = mcp_server.WorkspaceState(REPO_ROOT, None, {})
+        for after in (None, baseline):
+            entered = threading.Event()
+            release = threading.Event()
+
+            def scan(root: Path) -> mcp_server.WorkspaceState | None:
+                if scan_state.call_count == 1:
+                    return baseline
+                entered.set()
+                release.wait(timeout=5)
+                return after
+
+            with (
+                patch.object(mcp_server, "_workspace_state", side_effect=scan) as scan_state,
+                patch.object(mcp_server, "_workspace_delta", return_value=[
+                    {"path": "from_disk.py", "added": 1, "diff": "+def changed(): pass\n"},
+                ]),
+            ):
+                tid = manager.start_task(task="SCAN")
+                try:
+                    self.assertTrue(entered.wait(timeout=5))
+                    early = json.loads(manager.get_changes(tid))
+                    self.assertFalse(early["diff_truncated"])
+                    self.assertEqual(early["files"], [])
+                finally:
+                    release.set()
+                self.assertEqual(manager.wait_tasks([tid], timeout_sec=10)[0].status, "completed")
+                late = json.loads(manager.get_changes(tid))
+                self.assertEqual(late["diff_truncated"], after is None)
+                if after is not None:
+                    self.assertEqual(late["files"][0]["source"], "workspace")
+
+    def _start_companion_writer(self) -> tuple[mcp_server.DshSubagentManager, str]:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=self.tmp_path, log_dir=self.log_dir, dsh_bin=str(self.mock_dsh),
+        )
+        self.addCleanup(manager.shutdown_all)
+        command = ([sys.executable, "-u", str(self.mock_dsh)], {"MOCK_DSH_COMPANION": "1"})
+        with patch.object(mcp_server, "_prepare_dsh_command", return_value=command):
+            tid = manager.start_task(task="SLOW:10", mode="workspace-write")
+        self.assertTrue(manager.get_worker(tid).is_companion)
+        return manager, tid
+
+    def test_cancel_reserves_writer_and_session_until_backend_stops(self) -> None:
+        manager, tid = self._start_companion_writer()
+        worker = manager.get_worker(tid)
+        host = worker._host
+        self.assertIsNotNone(host)
+        close_session = host.close_session
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_close(sid: str) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5)
+            return close_session(sid)
+
+        with patch.object(host, "close_session", side_effect=blocked_close), ThreadPoolExecutor(1) as pool:
+            cancel = pool.submit(manager.cancel_task, tid)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                self.assertTrue(manager.write_lock_status()["locked"])
+                self.assertEqual(manager.get_task(tid).status, "cancelled")
+                with self.assertRaisesRegex(RuntimeError, "写锁"):
+                    manager.start_task(task="OTHER WRITER", mode="workspace-write")
+                with self.assertRaisesRegex(RuntimeError, "正在取消"):
+                    manager.start_task(task="SAME SESSION", session_id=worker.session_id, mode="read-only")
+                other = manager.start_task(task="READER", mode="read-only")
+                self.assertEqual(manager.wait_tasks([other], timeout_sec=2)[0].status, "completed")
+            finally:
+                release.set()
+            self.assertEqual(cancel.result(timeout=5).status, "cancelled")
+        self.assertFalse(manager.write_lock_status()["locked"])
+        next_tid = manager.start_task(task="NEXT", session_id=worker.session_id, mode="workspace-write")
+        self.assertEqual(manager.wait_tasks([next_tid], timeout_sec=5)[0].status, "completed")
+
+    def test_failed_cancel_keeps_reservation_until_retry(self) -> None:
+        manager, tid = self._start_companion_writer()
+        worker = manager.get_worker(tid)
+        with patch.object(worker._host, "close_session", side_effect=TimeoutError):
+            with self.assertRaisesRegex(RuntimeError, "未确认"):
+                manager.cancel_task(tid)
+        self.assertTrue(manager.write_lock_status()["locked"])
+        with self.assertRaisesRegex(RuntimeError, "写锁"):
+            manager.start_task(task="OTHER WRITER")
+        self.assertEqual(manager.cancel_task(tid).status, "cancelled")
+        self.assertFalse(manager.write_lock_status()["locked"])
+
+    def test_cancel_retry_accepts_late_close_response(self) -> None:
+        manager, tid = self._start_companion_writer()
+        worker = manager.get_worker(tid)
+        host = worker._host
+        close_session = host.close_session
+        handle_frame = host._handle_incoming_frame
+        release = threading.Event()
+        received = threading.Event()
+
+        def delay_close_response(line: str, frame: dict[str, Any]) -> None:
+            if frame.get("result") == {"closed": True}:
+                release.wait(timeout=5)
+                handle_frame(line, frame)
+                received.set()
+            else:
+                handle_frame(line, frame)
+
+        with (
+            patch.object(host, "_handle_incoming_frame", side_effect=delay_close_response),
+            patch.object(host, "close_session", side_effect=lambda sid: close_session(sid, timeout=0.05)) as close,
+        ):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "未确认"):
+                    manager.cancel_task(tid)
+                self.assertTrue(manager.write_lock_status()["locked"])
+            finally:
+                release.set()
+            self.assertTrue(received.wait(timeout=5))
+            self.assertEqual(manager.cancel_task(tid).status, "cancelled")
+            close.assert_called_once_with(worker.session_id)
+        self.assertFalse(manager.write_lock_status()["locked"])
+
+    def test_cancel_all_continues_after_failed_close_and_retries_only_pending(self) -> None:
+        manager, tid = self._start_companion_writer()
+        reader = manager.start_task(task="SLOW:10", mode="read-only")
+        worker = manager.get_worker(tid)
+        host = worker._host
+        close_session = host.close_session
+
+        def fail_writer(sid: str) -> dict[str, Any]:
+            if sid == worker.session_id:
+                return {"closed": False}
+            return close_session(sid)
+
+        with patch.object(host, "close_session", side_effect=fail_writer):
+            with self.assertRaisesRegex(RuntimeError, tid):
+                manager.cancel_all()
+        self.assertEqual(manager.get_task(reader).status, "cancelled")
+        self.assertTrue(manager.write_lock_status()["locked"])
+        self.assertEqual(manager.cancel_all(), 1)
+        self.assertFalse(manager.write_lock_status()["locked"])
+        self.assertEqual(manager.cancel_all(), 0)
 
     def test_cancel_task_writes_report_outside_manager_lock(self) -> None:
         manager = mcp_server.DshSubagentManager(
@@ -2404,7 +2579,7 @@ class McpServerTests(unittest.TestCase):
             orig_write_content(path, payload)
 
         try:
-            tid = manager.start_task(task="SLOW:5.0", mode="read-only")
+            tid = manager.start_task(task="SLOW:5.0", mode="workspace-write")
             worker = manager.get_worker(tid)
             expected_report_path = worker.report_path
 
@@ -2423,6 +2598,7 @@ class McpServerTests(unittest.TestCase):
                 t.start()
                 try:
                     self.assertTrue(entered.wait(timeout=5.0), "report disk write was not reached")
+                    self.assertIsNotNone(worker._proc.poll(), "writer is still running during report I/O")
                     # Manager._lock must be free while disk I/O is blocked.
                     self.assertTrue(manager._lock.acquire(blocking=False), "Manager._lock was held during report write")
                     manager._lock.release()
