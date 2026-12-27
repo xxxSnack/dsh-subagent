@@ -224,8 +224,10 @@ SERVER_INSTRUCTIONS = (
     "After a `max` investigation produces a concise report, start a clean new `minimal` + `low` session to implement changes.\n"
     "- Concurrency & permissions: default `mode='danger-full-access'` (scoped via prompt + verified via `dsh_changes`/git); "
     "strict single-writer mutex allows at most 1 active write task, while `mode='read-only'` and `role='recon'|'verify'` run concurrently.\n"
-    "- Waiting & approvals: prefer `dsh_run` for single tasks and blocking `dsh_wait` for spawned tasks (stop when `pending_task_ids` is empty; "
-    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). For tasks >3 min over stdio without SSE, spawn and use host timers instead of polling. "
+    "- Waiting & approvals: for quick tasks (<=3 min), use `dsh_run` or `dsh_spawn` + blocking `dsh_wait` (stop when `pending_task_ids` is empty; "
+    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). "
+    "For heavy tasks likely >3 min over stdio without SSE (e.g. `max` deep investigation, large refactors/batches, long builds/tests), "
+    "proactively use `dsh_spawn` and set a long host timer of 15-30 minutes (do NOT set short 1-5 min timers or poll) before waking up to check via `dsh_manage(action='status')` or `dsh_wait`. "
     "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
     "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
     "use `dsh_manage(action='trace')` for bounded high-signal `.jsonl` trace reads (bypasses cooldown) and "
@@ -3673,7 +3675,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "dsh_run",
         "description": (
             "同步运行或续跑本地 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理任务，阻塞至完成、"
-            "失败、触发审批/提问中断或超时。单任务（尤其是修改任务）默认首选本工具。"
+            "失败、触发审批/提问中断或超时。预计 3 分钟内完成的单任务默认首选本工具；"
+            "预计超过 3 分钟的重任务（如 max 深度调研、大范围改造、长测试/构建）在 stdio 模式下应改用 dsh_spawn 并设定 15–30 分钟长宿主定时器。"
             "服务端执行严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间可并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
         ),
         "inputSchema": {
@@ -3724,7 +3727,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "dsh_spawn",
         "description": (
             "异步在后台拉起一个 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理，立即返回 task_id 与 session_id，"
-            "用于并发多个只读任务或「1 写 + N 只读」并发，随后必须直接调用阻塞式 dsh_wait 等待结果。"
+            "用于并发多个只读任务、「1 写 + N 只读」并发，以及预计超过 3 分钟的重任务（如 max 深度调研、大范围改造、长测试/构建）。"
+            "常规短任务可直接调用阻塞式 dsh_wait 等待；重任务在 stdio 模式下应主动设定 15–30 分钟的长宿主定时器后再唤醒检查（勿设 3–5 分钟短定时或高频轮询）。"
             "严格单写互斥：已有修改任务活动时允许并发派发 mode='read-only' 或 role='recon'/'verify' 任务。"
         ),
         "inputSchema": {
