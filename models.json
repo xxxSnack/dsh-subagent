@@ -1,0 +1,55 @@
+{
+  "default": {"provider": "opencode-go", "model": "deepseek-v4.1-flash"},
+  "providers": {
+    "opencode-go": {
+      "enabled": true,
+      "apiKeyEnv": "OPENCODE_GO_API_KEY",
+      "models": {
+        "deepseek-v4.1-flash": {
+          "enabled": true,
+          "name": "DeepSeek V4.1 Flash",
+          "contextWindow": 500000,
+          "maxTokens": 100000,
+          "input": ["text", "image"],
+          "reasoningEfforts": ["low", "max"],
+          "defaultEffort": "low"
+        }
+      }
+    },
+    "open-design": {
+      "enabled": true,
+      "apiKeyEnv": "OPEN_DESIGN_API_KEY",
+      "api": "openai-completions",
+      "baseURL": "https://amr-link.open-design.ai/v1",
+      "models": {
+        "deepseek-v4.1-flash-1214": {
+          "enabled": true,
+          "name": "deepseek-v4.1-flash-1214",
+          "contextWindow": 300000,
+          "maxTokens": 100000,
+          "input": ["text", "image"],
+          "reasoningEfforts": ["low", "max"],
+          "defaultEffort": "low"
+        },
+        "kimi-k3.2-flash-eco": {
+          "enabled": true,
+          "name": "kimi-k3.2-flash-eco",
+          "contextWindow": 300000,
+          "maxTokens": 50000,
+          "input": ["text", "image"],
+          "reasoningEfforts": ["low", "medium", "high"],
+          "defaultEffort": "low"
+        },
+        "kimi-k3.2-flash": {
+          "enabled": true,
+          "name": "kimi-k3.2-flash",
+          "contextWindow": 300000,
+          "maxTokens": 50000,
+          "input": ["text", "image"],
+          "reasoningEfforts": ["low", "medium", "high"],
+          "defaultEffort": "high"
+        }
+      }
+    }
+  }
+}

@@ -242,8 +242,8 @@ class DshCompanionServer {
     this.ctx = ctx;
     this.transport = transport;
     this.defaultCwd = process.cwd();
-    this.defaultProvider = "opencode-go";
-    this.defaultModel = "deepseek-v4.1-flash";
+    this.defaultProvider = undefined;
+    this.defaultModel = undefined;
     this.defaultReasoningEffort = undefined;
     this.defaultMaxTokens = undefined;
     this.approvalRequests = false;
@@ -454,20 +454,12 @@ class DshCompanionServer {
     }
 
     const cwd = typeof params.cwd === "string" && params.cwd.length > 0 ? resolve(params.cwd) : process.cwd();
-    const provider = typeof params.provider === "string" && params.provider.length > 0 ? params.provider : this.defaultProvider;
-    const model = typeof params.model === "string" && params.model.length > 0 ? params.model : this.defaultModel;
+    const { provider, model } = params;
+    if (typeof provider !== "string" || !provider || typeof model !== "string" || !model) {
+      throw new TypeError("initialize requires provider and model");
+    }
     const reasoningEffort = params.reasoningEffort;
     const maxTokens = params.maxTokens;
-
-    const llm = this.ctx.get("llm");
-    if (llm && typeof llm.resolveCallConfig === "function") {
-      await llm.resolveCallConfig({
-        provider,
-        model,
-        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-        ...(maxTokens === undefined ? {} : { maxTokens }),
-      });
-    }
 
     this.defaultCwd = cwd;
     this.defaultProvider = provider;
@@ -485,6 +477,7 @@ class DshCompanionServer {
         sessionCancel: true,
         sessionClose: true,
         perSessionPreset: true,
+        perSessionModel: true,
         perSessionEffort: true,
         perSessionCwd: true,
       },
@@ -498,10 +491,11 @@ class DshCompanionServer {
 
     const creation = this.#createSession(sessionId, resume, options);
     this.sessionCreations.set(sessionId, creation);
-    creation.finally(() => {
+    try {
+      return await creation;
+    } finally {
       this.sessionCreations.delete(sessionId);
-    });
-    return creation;
+    }
   }
 
   async #createSession(sessionId, resume, options = {}) {
@@ -531,12 +525,16 @@ class DshCompanionServer {
     const cwd = await this.#resolveCwd(options.cwd);
 
     const agentOptions = {
-      provider: this.defaultProvider,
-      model: this.defaultModel,
+      provider: options.provider ?? this.defaultProvider,
+      model: options.model ?? this.defaultModel,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       ...(maxTokens === undefined ? {} : { maxTokens }),
     };
 
+    const llm = this.ctx.get("llm");
+    if (typeof llm?.resolveCallConfig === "function") {
+      await llm.resolveCallConfig({ ...agentOptions });
+    }
     const meta = presetId === undefined ? { cwd } : { cwd, agentPreset: presetId };
     const handle = await (resume
       ? this.ctx.agents.resume({
@@ -593,6 +591,8 @@ class DshCompanionServer {
       failure: undefined,
       closing: false,
       agentPreset: presetId,
+      provider: agentOptions.provider,
+      model: agentOptions.model,
       reasoningEffort,
       permissionMode,
       cwd,
@@ -612,11 +612,15 @@ class DshCompanionServer {
 
   async #applySessionUpdates(rec, options = {}) {
     const agent = rec.handle.agent;
+    if ((options.provider !== undefined && options.provider !== rec.provider) ||
+        (options.model !== undefined && options.model !== rec.model)) {
+      throw new Error("Cannot switch provider or model in an existing session");
+    }
     if (options.reasoningEffort !== undefined && options.reasoningEffort !== rec.reasoningEffort) {
       if (agent.model && typeof agent.model.select === "function") {
         agent.model.select({
-          provider: this.defaultProvider,
-          model: this.defaultModel,
+          provider: rec.provider,
+          model: rec.model,
           reasoningEffort: options.reasoningEffort,
           ...(this.defaultMaxTokens === undefined ? {} : { maxTokens: this.defaultMaxTokens }),
         });
@@ -654,6 +658,8 @@ class DshCompanionServer {
     }
     const options = {
       agentPreset: params.agentPreset,
+      provider: params.provider,
+      model: params.model,
       reasoningEffort: params.reasoningEffort,
       permissionMode: params.permissionMode,
       cwd: params.cwd,
@@ -682,6 +688,8 @@ class DshCompanionServer {
     }
     await this.#openSession(sessionId, true, {
       agentPreset: params.agentPreset,
+      provider: params.provider,
+      model: params.model,
       reasoningEffort: params.reasoningEffort,
       permissionMode: params.permissionMode,
       cwd: params.cwd,

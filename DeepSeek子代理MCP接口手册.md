@@ -2,10 +2,11 @@
 
 仅大规模任务按 [dsh-delegate](../../.agents/skills/dsh-delegate/SKILL.md) 委派。服务端入口为 `tools/dsh/mcp_server.py`，配置见[多机器环境与辅助模型委派](多机器环境与辅助模型委派.md)。下文列出接口默认值。项目调用显式传 `timeout_sec=180`，超时后取消未完成任务并汇报。
 
-## 1. 七个工具速览
+## 1. 八个工具速览
 
 | 工具 | 用途 |
 | --- | --- |
+| `dsh_models` | 无参数，返回 `default` 和已启用的 `models`，每项含 `provider`、`model`、`reasoning_efforts`、`default_effort` |
 | `dsh_run` | 同步运行或续跑单个任务（单任务尤其是修改任务的首选） |
 | `dsh_spawn` | 异步拉起后台任务（仅用于多只读并发或“1 写 + N 只读”并发，派发后立即接 `dsh_wait`） |
 | `dsh_wait` | 阻塞等待一个或多个后台任务完成或触发交互 |
@@ -19,7 +20,10 @@
 - **共用参数**：
   - `task`（必填英文指令）、`label`（可选简短标签）、`cwd`（工作目录，默认仓库根目录）；
   - `mode`：可选 `read-only`、`workspace-write`、`danger-full-access`（不会自动升级权限）；
-  - `agent_mode`：仅 `minimal`（编码、局部修复）和 `ptc`（批量检索、修改、验证）。新任务 `recon`/`verify` 默认 `ptc`，其余默认 `minimal`。显式选择不改变权限。续跑沿用原模式，切换模式或从旧版升级须新建会话；
+  - `agent_mode` 可选 `minimal`（默认）、`standard`、`ptc`。续跑沿用原模式。
+  - `provider` 和 `model` 使用 `dsh_models` 返回的原始 ID。用户指定时按要求设置参数，不能只写在任务描述中。新会话省略两项使用默认组合，只传一项时组合必须唯一。
+  - `reasoning_effort` 严格匹配该组合允许的等级，省略时使用模型默认值。工具的公共枚举为所有启用模型的并集，各组合由 Schema 和服务端校验。无效组合不会启动任务。
+  - 续跑继承供应商、模型及等级，只允许调整等级。报告头的 `provider`、`model`、`effort` 标识本次派发参数。配置及示例见 [README](README.md#选择供应商和模型)。
   - `role`：角色预设，包括 `recon`（锁定 `read-only`）、`implement`（默认 `workspace-write`）、`verify`（默认 `read-only`）。传入 `role` 时服务端自动追加英文思考/汇报约束；不传时 `task` 原样转发；
   - `add_dirs`：额外可写目录列表，仅在 `workspace-write` 下生效，传入 `[]` 可撤销；
   - `session_id`：续跑同一会话时传入（须等上一轮结束），同一会话每轮都会生成新的 `task_id`。

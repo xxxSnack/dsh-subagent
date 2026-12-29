@@ -191,6 +191,7 @@ while True:
             sess = sessions.setdefault(sid, {"history": []})
             sess["last_prompt"] = text
             sess["history"].append(text)
+            sess.update({k: params[k] for k in ("provider", "model") if k in params})
             if "agentPreset" in params:
                 sess["agentPreset"] = params.get("agentPreset")
             if "reasoningEffort" in params:
@@ -220,6 +221,8 @@ while True:
                     info = {
                         "pid": os.getpid(),
                         "agentPreset": sess.get("agentPreset"),
+                        "provider": sess.get("provider"),
+                        "model": sess.get("model"),
                         "reasoningEffort": sess.get("reasoningEffort"),
                         "permissionMode": sess.get("permissionMode"),
                         "cwd": sess.get("cwd"),
@@ -743,6 +746,86 @@ class McpServerTests(unittest.TestCase):
         client.notify("notifications/initialized")
         return client
 
+    def test_model_catalog_and_invalid_combinations(self) -> None:
+        client = self._new_client()
+        self.addCleanup(client.close)
+        raw, failed = client.call_tool("dsh_models", {})
+        self.assertFalse(failed, raw)
+        self.assertNotIn("apiKeyEnv", raw)
+        self.assertNotIn("baseURL", raw)
+        catalog = json.loads(raw)
+        self.assertEqual(len(catalog["models"]), 4)
+        self.assertEqual(catalog["default"], {"provider": "opencode-go", "model": "deepseek-v4.1-flash"})
+        for item in catalog["models"]:
+            deepseek = item["model"].startswith("deepseek")
+            self.assertEqual(item["reasoning_efforts"], ["low", "max"] if deepseek else ["low", "medium", "high"])
+        for name in ("dsh_run", "dsh_spawn"):
+            for opts in (
+                {"reasoning_effort": "high"},
+                {"model": "deepseek-v4.1-flash-1214", "reasoning_effort": "high"},
+                {"model": "kimi-k3.2-flash", "reasoning_effort": "max"},
+                {"provider": "opencode-go", "model": "kimi-k3.2-flash"},
+                {"provider": "open-design"}, {"model": "unknown"}, {"reasoning_effort": None},
+            ):
+                resp = client.request("tools/call", {"name": name, "arguments": {"task": "X", **opts}})
+                self.assertEqual(resp["error"]["code"], -32602, resp)
+        self.assertFalse(self.state_file.exists())
+
+    def test_low_only_catalog_controls_schema_patch_and_dispatch(self) -> None:
+        path = self.tmp_path / "custom.json"
+        spec = {"contextWindow": 8000, "maxTokens": 500, "input": ["text"], "reasoningEfforts": ["low"]}
+        config = {"default": {"provider": "custom", "model": "new"},
+                  "providers": {"custom": {"apiKeyEnv": "CUSTOM_KEY", "models": {"new": spec}}}}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        client = self._new_client(extra_env={"DSH_MODELS_CONFIG": str(path)})
+        self.addCleanup(client.close)
+        for tool in client.request("tools/list")["result"]["tools"][:2]:
+            props = tool["inputSchema"]["properties"]
+            self.assertEqual(props["reasoning_effort"]["enum"], ["low"])
+            self.assertEqual(props["model"]["enum"], ["new"])
+            for effort in ("medium", "high", "max", "LOW"):
+                resp = client.request("tools/call", {"name": tool["name"],
+                                      "arguments": {"task": "X", "reasoning_effort": effort}})
+                self.assertEqual(resp["error"]["code"], -32602)
+        report, failed = client.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only"})
+        self.assertFalse(failed, report)
+        payload = json.loads(_parse_header(report)[1])
+        self.assertEqual(payload["params"]["model"], "new")
+        self.assertEqual(payload["params"]["reasoningEffort"], "low")
+        patch = Path(next(arg for arg in payload["argv"] if arg.endswith("models.yml")))
+        models = json.loads(patch.read_text("utf-8"))[-1]["config"]["providers"]["custom"]["models"]
+        self.assertEqual(models[0]["reasoningEfforts"], {"low": "low"})
+        spec["defaultEffort"] = "high"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "defaultEffort"):
+            mcp_server.ModelCatalog(path)
+
+    def test_explicit_model_and_resume_across_restart(self) -> None:
+        client = self._new_client()
+        args = {"task": "INSPECT_INIT", "mode": "read-only"}
+        try:
+            for model, effort in (("kimi-k3.2-flash-eco", "low"), ("kimi-k3.2-flash", "high")):
+                report, failed = client.call_tool("dsh_run", dict(args, provider="open-design", model=model))
+                self.assertFalse(failed, report)
+                meta, body = _parse_header(report)
+                params = json.loads(body)["params"]
+                self.assertEqual((params["provider"], params["model"], params["reasoningEffort"]),
+                                 ("open-design", model, effort))
+        finally:
+            client.close()
+        client = self._new_client()
+        self.addCleanup(client.close)
+        args["session_id"] = meta["session_id"]
+        for opts in ({"provider": "opencode-go"}, {"reasoning_effort": "max"}):
+            _, failed = client.call_tool("dsh_spawn", dict(args, **opts))
+            self.assertTrue(failed)
+        for opts, effort in (({}, "high"), ({"reasoning_effort": "medium"}, "medium")):
+            report, failed = client.call_tool("dsh_run", dict(args, **opts))
+            self.assertFalse(failed, report)
+            meta, body = _parse_header(report)
+            self.assertEqual(meta["model"], "kimi-k3.2-flash")
+            self.assertEqual(json.loads(body)["params"]["reasoningEffort"], effort)
+
     def test_handshake_tools_and_unknown_method(self) -> None:
         client = self._new_client()
         try:
@@ -751,7 +834,7 @@ class McpServerTests(unittest.TestCase):
             names = [t["name"] for t in tools_resp["result"]["tools"]]
             self.assertEqual(
                 names,
-                ["dsh_run", "dsh_spawn", "dsh_wait", "dsh_approve", "dsh_answer", "dsh_manage", "dsh_changes"],
+                ["dsh_run", "dsh_spawn", "dsh_wait", "dsh_approve", "dsh_answer", "dsh_manage", "dsh_changes", "dsh_models"],
             )
             unk = client.request("nonexistent/method")
             self.assertEqual(unk["error"]["code"], -32601)
@@ -869,7 +952,7 @@ class McpServerTests(unittest.TestCase):
         client = self._new_client(extra_env={"PATH": ""}, dsh_bin="")
         try:
             tools_resp = client.request("tools/list")
-            self.assertEqual(len(tools_resp["result"]["tools"]), 7)
+            self.assertEqual(len(tools_resp["result"]["tools"]), 8)
             text, is_error = client.call_tool("dsh_run", {"task": "hello"})
             self.assertTrue(is_error)
             self.assertIn("dsh", text)
@@ -905,7 +988,7 @@ class McpServerTests(unittest.TestCase):
             self.assertIn("sdk-preset", payload["argv"])
             self.assertEqual(meta["agent_mode"], "minimal")
             self.assertTrue(any(p.endswith("minimal.yml") for p in payload["argv"]))
-            self.assertTrue(any(p.endswith("opencode_go_flash_max.yml") for p in payload["argv"]))
+            self.assertTrue(any(p.endswith("models.yml") for p in payload["argv"]))
             self.assertTrue(any(p.endswith("sdk_subagent.yml") for p in payload["argv"]))
 
             log_file = Path(meta["log"])
@@ -2178,6 +2261,8 @@ class McpServerTests(unittest.TestCase):
             s2, err2 = client.call_tool("dsh_spawn", {
                 "task": "SLOW:0.4",
                 "agent_mode": "standard",
+                "provider": "open-design",
+                "model": "deepseek-v4.1-flash-1214",
                 "reasoning_effort": "max",
                 "mode": "read-only",
                 "cwd": str(cwd_alt),
@@ -2218,6 +2303,9 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(payloads[0]["reasoningEffort"], "low")
             self.assertEqual(payloads[1]["agentPreset"], "standard")
             self.assertEqual(payloads[1]["reasoningEffort"], "max")
+            self.assertEqual(payloads[0]["provider"], "opencode-go")
+            self.assertEqual(payloads[1]["provider"], "open-design")
+            self.assertEqual(payloads[1]["model"], "deepseek-v4.1-flash-1214")
             self.assertEqual(Path(payloads[1]["cwd"]).resolve(), cwd_alt.resolve())
             self.assertEqual(payloads[2]["agentPreset"], "ptc")
             self.assertEqual(payloads[2]["reasoningEffort"], "low")

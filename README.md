@@ -25,7 +25,7 @@ dsh-subagent (mcp_server.py · 纯 Python 标准库)
 - **零外部依赖、开箱即用**：核心服务端 [`mcp_server.py`](mcp_server.py) 仅依赖 Python 标准库，伴生插件 [`dsh_companion.mjs`](dsh_companion.mjs) 仅依赖 Node.js 内置模块（不 `import` 任何 DSH 内部包），无需 `pip install` 或 `npm install`。
 - **内置委派规范，无需额外配置 Skill**：通过 MCP `initialize.instructions` 自动向主模型注入完整的委派纪律（何时委派、模式与思考强度选择、单写互斥、审批自审、等待策略、`Goal / Scope / Contract / Checks / Report` 派发模板），客户端只需配置一段 MCP 即可完整生效。
 - **v2 单常驻无头进程多会话并发（可自动降级）**：
-  - 默认通过 [`dsh_companion.mjs`](dsh_companion.mjs) 与合并预设 [`all_presets.yml`](all_presets.yml) 启动 **1 个常驻无头 `dsh` 进程**，同进程并发托管不同 `agent_mode`（`minimal` / `standard` / `ptc`）、不同 `reasoning_effort`（`low` / `high` / `max`）、不同 `cwd` 的多个会话；
+  - 默认通过 [`dsh_companion.mjs`](dsh_companion.mjs) 与合并预设 [`all_presets.yml`](all_presets.yml) 启动 **1 个常驻无头 `dsh` 进程**，同进程并发托管不同 `agent_mode`（`minimal` / `standard` / `ptc`）、不同供应商、模型和 `reasoning_effort`、不同 `cwd` 的多个会话；
   - 原生支持单会话精准 `session/cancel`（取消单任务绝不误杀同进程并发任务）与 `session/close`（用完即释放内存句柄，无单进程会话数上限）；
   - 若传入 `--no-companion`、伴生插件加载失败或后端未声明 `capabilities.multiSession=true`，**自动无缝回退**至标准 `sdk-preset` 模式（带空闲进程借用池）。
 - **双传输支持（stdio + Streamable HTTP / SSE 保活）**：
@@ -124,13 +124,14 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 
 ## MCP 工具一览
 
-仅暴露 **7 个高内聚工具**，常驻工具面极省 Token：
+服务提供 **8 个工具**。
 
 | 工具 | 用途 |
 | --- | --- |
 | `dsh_run` | 同步运行或续跑单个任务，阻塞至完成、失败、交互挂起或超时（单任务首选） |
 | `dsh_spawn` | 异步后台拉起任务并立即返回 `task_id` / `session_id`（用于并发多只读或「1 写 + N 只读」） |
 | `dsh_wait` | 阻塞等待一个或多个后台任务（`wait_all=false` 等任一，`true` 等全部；遇审批/提问提前返回） |
+| `dsh_models` | 无参数，查询启用的供应商、模型、默认值和各模型的推理等级 |
 | `dsh_changes` | 零模型开销的旁路代码验收：`detail="summary"` 返回文件与符号摘要，`detail="diff"` 按 `path`/`symbol` 提取局部补丁 |
 | `dsh_approve` | 响应 `status=needs_approval` 的权限审批挂起（`allow` / `reject` / `cancel`） |
 | `dsh_answer` | 响应 `status=needs_input` 的子代理提问挂起 |
@@ -140,7 +141,7 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 
 ## 运行模式（`agent_mode`）与思考强度（`reasoning_effort`）
 
-支持三种运行模式与三档思考强度（`low` / `high` / `max`）：
+运行模式独立于模型。推理强度由所选模型的 `reasoningEfforts` 限定。
 
 | `agent_mode` | 定位与适用场景 |
 | --- | --- |
@@ -148,11 +149,30 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 | **`standard`** | 需要查外部文档、调用 Skills 或使用网络搜索时显式指定 |
 | **`ptc`** | 特种批处理：仅用于 50+ 文件批量改造、大体积日志过滤与数据聚合；**会话中途禁止切换权限 `mode`** |
 
-**推荐工作流**：
+### 选择供应商和模型
 
-1. **80% 日常编码 / 修复明确 Bug**：`agent_mode="minimal"` + `reasoning_effort="low"`
-2. **陌生仓库深度排查 / 跨模块追踪**：先用 `minimal`（需查外部资料用 `standard`）+ `reasoning_effort="max"` 摸清调用链并产出报告，再另起干净的 `minimal` + `reasoning_effort="low"` 新会话落地修改
-3. **大规模批处理 / 数据聚合**：`agent_mode="ptc"` + `reasoning_effort="low"`
+[`models.json`](models.json) 是唯一模型配置来源。以下为随仓库提供的初始配置，当前生效值可调用 `dsh_models({})` 查询。
+
+| provider | model | 允许的 reasoning_effort | 默认 |
+| --- | --- | --- | --- |
+| opencode-go | deepseek-v4.1-flash | low、max | low（默认模型） |
+| open-design | deepseek-v4.1-flash-1214 | low、max | low |
+| open-design | kimi-k3.2-flash-eco | low、medium、high | low |
+| open-design | kimi-k3.2-flash | low、medium、high | high |
+
+`dsh_run` 和 `dsh_spawn` 都接受独立的 `provider` 和 `model`。例如：
+
+```json
+{
+  "task": "Review the cache invalidation logic and report risks in English.",
+  "mode": "read-only",
+  "provider": "open-design",
+  "model": "kimi-k3.2-flash",
+  "reasoning_effort": "medium"
+}
+```
+
+用户明确指定的选项必须通过工具参数传入。省略两个 ID 时新会话使用默认组合，只传一个 ID 时必须能唯一确定组合。不支持的等级、禁用的模型和歧义组合在派发前拒绝，禁止自动换模型或降级。续跑继承原组合和等级，可改为该模型允许的另一等级。换供应商或模型请新建会话。
 
 > 同一 `session_id` 续跑时不允许切换 `agent_mode`（`session_id` 已内嵌模式标识），更换模式请新建会话。
 
@@ -177,22 +197,30 @@ dsh-subagent/
 ├── mcp_server.py                  # MCP 服务端主程序（纯 Python 标准库）
 ├── dsh_companion.mjs              # v2 单进程多会话伴生插件（纯 Node.js 内置模块）
 ├── all_presets.yml                # v2 合并预设补丁（minimal / standard / ptc）
-├── opencode_go_flash_max.yml      # 模型与供应商补丁（默认 opencode-go / deepseek-v4.1-flash）
+├── models.json                    # 供应商、模型、默认值与推理等级
+├── model_config.py                # 目录校验、模型选择与 Harness 补丁生成
 ├── sdk_subagent.yml               # SDK 轻量启动补丁（关闭桌面无关插件与启动等待）
 ├── minimal.yml                    # 标准回退模式：minimal 预设
 ├── standard.yml                   # 标准回退模式：standard 预设（含 fs-search / skill / web）
 ├── ptc.yml                        # 标准回退模式：ptc 批处理预设
-├── test_mcp_server.py             # 零依赖单元测试套件（42 项测试，内置 Mock DSH 进程）
+├── test_mcp_server.py             # 零依赖单元测试套件（内置 Mock DSH 进程）
 └── DeepSeek子代理MCP接口手册.md    # 详细接口协议参考
 ```
 
-如需切换自定义供应商或模型，编辑 [`opencode_go_flash_max.yml`](opencode_go_flash_max.yml) 并同步调整 [`mcp_server.py`](mcp_server.py) 中 `initialize` RPC 的 `provider` / `model` 字段即可。
+### 自定义配置
+
+1. 编辑 `models.json`。也可用环境变量 `DSH_MODELS_CONFIG` 指向另一份完整 JSON 文件，启动时只读取选中的一份。文件缺失、重复 ID 或默认组合不可用时会报错。
+2. 在 `providers` 下按供应商 ID 配置 `apiKeyEnv`，自定义接口可设置 `api` 与 `baseURL`。凭据存入 Harness 本地凭据库，配置中仅写环境变量名。供应商或模型可用 `"enabled": false` 停用。
+3. 在 `models` 中用真实模型 ID 作为键，设置 `name`、`contextWindow`、`maxTokens`、`input` 和非空 `reasoningEfforts`。例如只开放低档时写 `"reasoningEfforts": ["low"], "defaultEffort": "low"`。省略 `defaultEffort` 时取第一项，显式默认值必须在列表内。
+4. 顶层 `default` 指定默认 `provider` 和 `model`。保存后重启 MCP 并刷新客户端工具列表。初始化指令、工具参数和临时 Harness 补丁均从同一份配置生成。无需改动桌面端 profile。
+
+会话选择保存在日志目录的 `sessions/` 中。重启后续跑会按当前配置重新校验。旧会话缺少绑定文件时请新建会话。
 
 ---
 
 ## 运行测试
 
-项目内置 42 项零外部依赖单元测试（不消耗真实模型 Token）：
+项目内置零外部依赖单元测试（不消耗真实模型 Token）：
 
 ```bash
 python -m unittest discover -s . -p "test_*.py" -v

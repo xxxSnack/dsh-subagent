@@ -43,7 +43,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+
+if __package__:
+    from .model_config import ModelCatalog
+else:
+    from model_config import ModelCatalog
 
 _THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path.cwd().resolve()
@@ -201,7 +206,21 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         except OSError:
             pass
 
-PATCH_CORE = _THIS_DIR / "opencode_go_flash_max.yml"
+CATALOG = ModelCatalog(Path(os.environ.get("DSH_MODELS_CONFIG", _THIS_DIR / "models.json")))
+DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_EFFORT = CATALOG.resolve()
+# JSON is a YAML subset. Keep this immutable snapshot alive for all child processes.
+_PATCH_DIR = tempfile.TemporaryDirectory(prefix="dsh_models_")
+PATCH_CORE = Path(_PATCH_DIR.name) / "models.yml"
+PATCH_CORE.write_text(json.dumps(CATALOG.patch(), ensure_ascii=False), encoding="utf-8")
+
+
+class SessionModel(NamedTuple):
+    provider: str
+    model: str
+    reasoning_effort: str
+
+
+
 PATCH_SDK = _THIS_DIR / "sdk_subagent.yml"
 PATCH_ALL_PRESETS = _THIS_DIR / "all_presets.yml"
 COMPANION_PLUGIN = _THIS_DIR / "dsh_companion.mjs"
@@ -220,13 +239,15 @@ SERVER_INSTRUCTIONS = (
     "- agent_mode: default `minimal` (local coding/bugfixes); use `standard` only for external docs/skills/web; "
     "use `ptc` only for 50+ file batch ops or large log aggregation (do not switch `mode` mid-session on `ptc`). "
     "Never change `agent_mode` when resuming a `session_id`.\n"
-    "- reasoning_effort: `low` (default for routine coding/bugfixes/PTC), `high`, or `max` (unfamiliar repos / cross-module tracing). "
-    "After a `max` investigation produces a concise report, start a clean new `minimal` + `low` session to implement changes.\n"
+    "- Honor explicit user requests for provider, model and reasoning_effort exactly. Pass them as tool arguments, "
+    "never silently substitute. Check dsh_models for allowed combinations and ask if ambiguous. "
+    "Omit selection for defaults. Resume with the same provider/model or start a new session to switch. "
+    f"Default: {DEFAULT_PROVIDER}/{DEFAULT_MODEL}. Allowed reasoning_effort by model: {CATALOG.guide}.\n"
     "- Concurrency & permissions: default `mode='danger-full-access'` (scoped via prompt + verified via `dsh_changes`/git); "
     "strict single-writer mutex allows at most 1 active write task, while `mode='read-only'` and `role='recon'|'verify'` run concurrently.\n"
     "- Waiting & approvals: for quick tasks (<=3 min), use `dsh_run` or `dsh_spawn` + blocking `dsh_wait` (stop when `pending_task_ids` is empty; "
     "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). "
-    "For heavy tasks likely >3 min over stdio without SSE (e.g. `max` deep investigation, large refactors/batches, long builds/tests), "
+    "For heavy tasks likely >3 min over stdio without SSE (e.g. deep investigation, large refactors/batches, long builds/tests), "
     "proactively use `dsh_spawn` and set a long host timer of 15-30 minutes (do NOT set short 1-5 min timers or poll) before waking up to check via `dsh_manage(action='status')` or `dsh_wait`. "
     "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
     "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
@@ -261,17 +282,35 @@ AGENT_MODE_SCHEMA = {
         "ptc=特种批处理（仅50+文件批量改造、大日志过滤聚合时使用，中途禁止切换权限）。续跑沿用原模式。"
     ),
 }
-REASONING_EFFORTS = ("low", "high", "max")
-DEFAULT_REASONING_EFFORT = "low"
-REASONING_EFFORT_SCHEMA = {
-    "type": "string",
-    "enum": list(REASONING_EFFORTS),
-    "description": (
-        "思考等级（新任务默认 low，支持 low/high/max）："
-        "low=80%日常编码/修明确Bug/PTC批处理；"
-        "max=陌生仓库深度排查/跨模块追踪/查资料（调研出报告后建议另起干净的 minimal+low 新会话落地编码）。"
-    ),
+MODEL_PROPERTIES = {
+    "provider": {"type": "string", "enum": list(CATALOG.providers),
+                 "description": f"供应商 ID，新会话默认 {DEFAULT_PROVIDER}。用户指定时须原样传入。"},
+    "model": {"type": "string", "enum": sorted({m for _, m in CATALOG.models}),
+              "description": f"真实模型 ID，新会话默认 {DEFAULT_MODEL}。续跑沿用原组合，换模型请新建会话。"},
+    "reasoning_effort": {"type": "string", "enum": CATALOG.efforts,
+                         "description": "只允许所选模型配置的等级。省略时新会话用模型默认，续跑继承。" + CATALOG.guide},
 }
+# Restrict explicit pairs in JSON Schema too. Resolve omitted values and session
+# bindings authoritatively in start_task, even for clients that ignore schema.
+def _model_rules():
+    rules = []
+    for (provider, model), item in CATALOG.models.items():
+        constraints = {"provider": {"const": provider}, "model": {"const": model},
+                       "reasoning_effort": {"enum": item["reasoning_efforts"]}}
+        # A resumed session can omit either field. A new session may only
+        # omit a field if the remaining ID is unique or both use the default.
+        alternatives = [{"required": ["session_id"]}, {"required": ["provider", "model"]}]
+        if sum(m == model for _, m in CATALOG.models) == 1:
+            alternatives.append({"required": ["model"]})
+        if sum(p == provider for p, _ in CATALOG.models) == 1:
+            alternatives.append({"required": ["provider"]})
+        if (provider, model) == CATALOG.default:
+            alternatives.append({"not": {"anyOf": [{"required": ["provider"]}, {"required": ["model"]}]}})
+        rules.append({"properties": constraints, "anyOf": alternatives})
+    return rules
+
+
+MODEL_RULES = _model_rules()
 VALID_ROLES = ("recon", "implement", "verify")
 READ_ONLY_ROLES = frozenset({"recon", "verify"})
 ROLE_DEFAULT_MODE: dict[str, str] = {
@@ -1322,6 +1361,8 @@ class TaskReport:
     mode: str
     agent_mode: str
     reasoning_effort: str
+    provider: str
+    model: str
     cwd: Path
     add_dirs: tuple[str, ...]
     status: str
@@ -1458,9 +1499,9 @@ class DshCompanionHost:
                 {
                     "cwd": str(self.cwd),
                     "approvalRequests": True,
-                    "provider": "opencode-go",
-                    "model": "deepseek-v4.1-flash",
-                    "reasoningEffort": DEFAULT_REASONING_EFFORT,
+                    "provider": DEFAULT_PROVIDER,
+                    "model": DEFAULT_MODEL,
+                    "reasoningEffort": DEFAULT_EFFORT,
                     "capabilities": {"userQuestions": True},
                 },
                 timeout=init_timeout,
@@ -1674,6 +1715,8 @@ class DshSdkWorker:
         resumed_from_disk: bool,
         agent_mode: str,
         reasoning_effort: str,
+        provider: str,
+        model: str,
         mode: str,
         is_write_task: bool = True,
         cwd: Path,
@@ -1693,6 +1736,8 @@ class DshSdkWorker:
         self.is_write_task = is_write_task
         self.agent_mode = agent_mode
         self.reasoning_effort = reasoning_effort
+        self.provider = provider
+        self.model = model
         self.cwd = cwd
         self.add_dirs = list(add_dirs)
         self.label = label
@@ -1785,6 +1830,8 @@ class DshSdkWorker:
                     resume_params: dict[str, Any] = {
                         "sessionId": self.session_id,
                         "agentPreset": self.agent_mode,
+                        "provider": self.provider,
+                        "model": self.model,
                         "reasoningEffort": self.reasoning_effort,
                         "cwd": str(self.cwd),
                     }
@@ -1865,8 +1912,8 @@ class DshSdkWorker:
                 {
                     "cwd": str(self.cwd),
                     "approvalRequests": True,
-                    "provider": "opencode-go",
-                    "model": "deepseek-v4.1-flash",
+                    "provider": self.provider,
+                    "model": self.model,
                     "reasoningEffort": self.reasoning_effort,
                     "capabilities": {"userQuestions": True},
                 },
@@ -2085,11 +2132,20 @@ class DshSdkWorker:
         if self._host is not None:
             self._host.attach(self.session_id, self)
             prompt_params["agentPreset"] = self.agent_mode
+            prompt_params["provider"] = self.provider
+            prompt_params["model"] = self.model
             prompt_params["reasoningEffort"] = self.reasoning_effort
             prompt_params["cwd"] = str(self.cwd)
             if self.mode:
                 prompt_params["permissionMode"] = self.mode
         try:
+            # Preserve the route across worker eviction and MCP restarts.
+            binding = self.log_dir / "sessions" / f"{self.session_id}.json"
+            binding.parent.mkdir(parents=True, exist_ok=True)
+            tmp = binding.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            route = SessionModel(self.provider, self.model, self.reasoning_effort)
+            tmp.write_text(json.dumps(route._asdict()), encoding="utf-8")
+            tmp.replace(binding)
             self._rpc_call(
                 "session/prompt",
                 prompt_params,
@@ -2788,6 +2844,9 @@ class DshSdkWorker:
                 "phase": self.phase,
                 "mode": self.mode,
                 "agent_mode": self.agent_mode,
+                "provider": self.provider,
+                "model": self.model,
+                "reasoning_effort": self.reasoning_effort,
                 "label": self.label,
                 **t,
                 "steps": self.steps,
@@ -2888,7 +2947,7 @@ class DshSdkWorker:
         header = (
             f"[dsh] task_id={task_id} status={status} phase={phase} session_id={self.session_id} "
             f"elapsed_sec={timing['elapsed_sec']} last_event_age_sec={timing['last_event_age_sec']} "
-            f"mode={self.mode} agent_mode={self.agent_mode} effort={self.reasoning_effort} steps={steps} tool_calls={tool_calls}{rw_str}{token_str} "
+            f"mode={self.mode} agent_mode={self.agent_mode} provider={self.provider} model={self.model} effort={self.reasoning_effort} steps={steps} tool_calls={tool_calls}{rw_str}{token_str} "
             f"log={rel_log}{report_part}"
         )
         lines: list[str] = []
@@ -2932,6 +2991,8 @@ class DshSdkWorker:
             self.mode,
             self.agent_mode,
             self.reasoning_effort,
+            self.provider,
+            self.model,
             self.cwd,
             tuple(self.add_dirs),
             status,
@@ -3116,6 +3177,8 @@ class DshSubagentManager:
         task: str,
         mode: str | None = None,
         agent_mode: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
         reasoning_effort: str | None = None,
         role: str | None = None,
         cwd: str | None = None,
@@ -3136,8 +3199,6 @@ class DshSubagentManager:
         effective_task = f"{task}{ROLE_REPORT_SUFFIX[role]}" if role else task
         if agent_mode is not None and agent_mode not in AGENT_MODES:
             raise ValueError(f"agent_mode 仅支持 {AGENT_MODES} 之一。")
-        if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
-            raise ValueError(f"reasoning_effort 仅支持 {REASONING_EFFORTS} 之一。")
         if session_id:
             # 模式写入新会话标识，跨进程恢复时无需依赖可过期的任务缓存。
             match = re.fullmatch(r"session-(minimal|standard|ptc)-[0-9a-f-]{36}", session_id)
@@ -3184,11 +3245,13 @@ class DshSubagentManager:
                     f"PTC 会话中途禁止切换权限 mode（原={previous.mode!r}，请求={resolved_mode!r}）；"
                     f"请保持 mode={previous.mode!r}，或省略 session_id 新建会话。"
                 )
-            resolved_effort = (
-                reasoning_effort
-                if reasoning_effort is not None
-                else (previous.reasoning_effort if previous else DEFAULT_REASONING_EFFORT)
-            )
+            binding = previous
+            binding_path = self.log_dir / "sessions" / f"{sid}.json"
+            if session_id and binding is None:
+                if not binding_path.is_file():
+                    raise ValueError("无法确定旧会话的 provider/model，请省略 session_id 新建会话。")
+                binding = SessionModel(**json.loads(binding_path.read_text(encoding="utf-8")))
+            provider, model, resolved_effort = CATALOG.resolve(provider, model, reasoning_effort, binding)
             is_write_task = _needs_write_lock(resolved_mode, role)
 
             if is_write_task:
@@ -3204,6 +3267,7 @@ class DshSubagentManager:
             self._starting.add(sid)
         try:
             mode = resolved_mode
+            selection = SessionModel(provider, model, resolved_effort)
             if cwd is None and previous:
                 cwd = str(previous.cwd)
             resolved_cwd = self._resolve_cwd(cwd)
@@ -3219,7 +3283,7 @@ class DshSubagentManager:
                 if (
                     worker.is_alive()
                     and worker.mode == mode
-                    and worker.reasoning_effort == resolved_effort
+                    and (worker.provider, worker.model, worker.reasoning_effort) == selection
                     and worker.cwd == resolved_cwd
                     and worker.add_dirs == extra_dirs
                 ):
@@ -3257,7 +3321,7 @@ class DshSubagentManager:
                     and w.sessions_served < MAX_SESSIONS_PER_WORKER
                     and w.agent_mode == agent_mode
                     and w.mode == mode
-                    and w.reasoning_effort == resolved_effort
+                    and (w.provider, w.model, w.reasoning_effort) == selection
                     and w.cwd == resolved_cwd
                     and w.add_dirs == extra_dirs
                 ]
@@ -3299,7 +3363,7 @@ class DshSubagentManager:
                 mode,
                 is_write_task,
                 agent_mode,
-                resolved_effort,
+                selection,
                 resolved_cwd,
                 extra_dirs,
                 label,
@@ -3314,7 +3378,7 @@ class DshSubagentManager:
 
     def _launch(
         self, sid: str, resumed: bool, task: str, mode: str, is_write_task: bool,
-        agent_mode: str, reasoning_effort: str, resolved_cwd: Path,
+        agent_mode: str, selection: SessionModel, resolved_cwd: Path,
         extra_dirs: list[str], label: str | None,
         cancelled: threading.Event | None,
     ) -> str:
@@ -3331,7 +3395,9 @@ class DshSubagentManager:
             session_id=sid,
             resumed_from_disk=resumed,
             agent_mode=agent_mode,
-            reasoning_effort=reasoning_effort,
+            provider=selection.provider,
+            model=selection.model,
+            reasoning_effort=selection.reasoning_effort,
             mode=mode,
             is_write_task=is_write_task,
             cwd=resolved_cwd,
@@ -3674,20 +3740,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dsh_run",
         "description": (
+            "用户明确指定供应商、模型或思考等级时，必须通过对应参数原样传入，禁止擅自替换。可用组合见 dsh_models。"
             "同步运行或续跑本地 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理任务，阻塞至完成、"
             "失败、触发审批/提问中断或超时。预计 3 分钟内完成的单任务默认首选本工具；"
-            "预计超过 3 分钟的重任务（如 max 深度调研、大范围改造、长测试/构建）在 stdio 模式下应改用 dsh_spawn 并设定 15–30 分钟长宿主定时器。"
+            "预计超过 3 分钟的重任务（如深度调研、大范围改造、长测试/构建）在 stdio 模式下应改用 dsh_spawn 并设定 15–30 分钟长宿主定时器。"
             "服务端执行严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间可并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
         ),
         "inputSchema": {
             "type": "object",
+            "anyOf": MODEL_RULES,
+            "additionalProperties": False,
             "properties": {
                 "task": {
                     "type": "string",
                     "description": "发送给 dsh 的清晰闭环任务指令。必须使用英文编写，并要求子代理全程使用英文思考、汇报及编写中间文档；仅代码注释与可能给用户阅读的正式文档可使用中文。",
                 },
                 "agent_mode": AGENT_MODE_SCHEMA,
-                "reasoning_effort": REASONING_EFFORT_SCHEMA,
+                **MODEL_PROPERTIES,
                 "mode": {
                     "type": "string",
                     "enum": list(VALID_MODES),
@@ -3726,20 +3795,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dsh_spawn",
         "description": (
+            "用户明确指定供应商、模型或思考等级时，必须通过对应参数原样传入，禁止擅自替换。可用组合见 dsh_models。"
             "异步在后台拉起一个 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理，立即返回 task_id 与 session_id，"
-            "用于并发多个只读任务、「1 写 + N 只读」并发，以及预计超过 3 分钟的重任务（如 max 深度调研、大范围改造、长测试/构建）。"
+            "用于并发多个只读任务、「1 写 + N 只读」并发，以及预计超过 3 分钟的重任务（如深度调研、大范围改造、长测试/构建）。"
             "常规短任务可直接调用阻塞式 dsh_wait 等待；重任务在 stdio 模式下应主动设定 15–30 分钟的长宿主定时器后再唤醒检查（勿设 3–5 分钟短定时或高频轮询）。"
             "严格单写互斥：已有修改任务活动时允许并发派发 mode='read-only' 或 role='recon'/'verify' 任务。"
         ),
         "inputSchema": {
             "type": "object",
+            "anyOf": MODEL_RULES,
+            "additionalProperties": False,
             "properties": {
                 "task": {
                     "type": "string",
                     "description": "发送给 dsh 的清晰闭环任务指令。必须使用英文编写，并要求子代理全程使用英文思考、汇报及编写中间文档；仅代码注释与可能给用户阅读的正式文档可使用中文。",
                 },
                 "agent_mode": AGENT_MODE_SCHEMA,
-                "reasoning_effort": REASONING_EFFORT_SCHEMA,
+                **MODEL_PROPERTIES,
                 "mode": {
                     "type": "string",
                     "enum": list(VALID_MODES),
@@ -3898,7 +3970,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["task_id"],
         },
     },
+    {
+        "name": "dsh_models",
+        "description": "查询当前启用的供应商、模型、默认值和各模型允许的思考等级。无需发起模型请求。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
+
+
+DISPATCH_FIELDS = {
+    tool["name"]: set(tool["inputSchema"]["properties"])
+    for tool in TOOL_DEFINITIONS if tool["name"] in {"dsh_run", "dsh_spawn"}
+}
 
 
 class McpProtocolHandler:
@@ -4041,10 +4124,25 @@ class McpProtocolHandler:
         else:
             raise McpParamError("tools/call 'arguments' must be a JSON object.")
 
+        if tool_name == "dsh_models":
+            if args:
+                raise McpParamError("dsh_models 不接受参数")
+            return tool_name, args
+
         if tool_name in {"dsh_run", "dsh_spawn"}:
             self._require_non_empty_str(tool_name, args, "task")
+            unknown = args.keys() - DISPATCH_FIELDS[tool_name]
+            if unknown:
+                raise McpParamError(f"{tool_name} 未知参数 {sorted(unknown)}，请使用 provider、model、reasoning_effort 等工具定义的参数。")
             self._check_optional_enum(tool_name, args, "agent_mode", AGENT_MODES)
-            self._check_optional_enum(tool_name, args, "reasoning_effort", REASONING_EFFORTS)
+            for key in MODEL_PROPERTIES:
+                if key in args:
+                    self._require_non_empty_str(tool_name, args, key)
+            if not args.get("session_id"):
+                try:
+                    CATALOG.resolve(args.get("provider"), args.get("model"), args.get("reasoning_effort"))
+                except ValueError as exc:
+                    raise McpParamError(str(exc)) from exc
             self._check_optional_enum(tool_name, args, "mode", VALID_MODES)
             self._check_optional_enum(tool_name, args, "role", VALID_ROLES)
             self._check_optional_str(tool_name, args, "cwd")
@@ -4210,6 +4308,8 @@ class McpProtocolHandler:
         try:
             if interrupt and interrupt.is_set():
                 return "请求已取消", True
+            if name == "dsh_models":
+                return json.dumps(CATALOG.describe(), ensure_ascii=False), False
             if name == "dsh_run":
                 timeout_sec = max(10, min(900, int(args.get("timeout_sec", 900))))
                 max_chars = max(0, int(args.get("max_final_chars", 0)))
@@ -4218,6 +4318,8 @@ class McpProtocolHandler:
                     task=str(args.get("task", "")),
                     mode=args.get("mode"),
                     agent_mode=args.get("agent_mode"),
+                    provider=args.get("provider"),
+                    model=args.get("model"),
                     reasoning_effort=args.get("reasoning_effort"),
                     role=args.get("role"),
                     cwd=args.get("cwd"),
@@ -4241,6 +4343,8 @@ class McpProtocolHandler:
                     task=str(args.get("task", "")),
                     mode=args.get("mode"),
                     agent_mode=args.get("agent_mode"),
+                    provider=args.get("provider"),
+                    model=args.get("model"),
                     reasoning_effort=args.get("reasoning_effort"),
                     role=args.get("role"),
                     cwd=args.get("cwd"),
