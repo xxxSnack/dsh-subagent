@@ -47,6 +47,13 @@ from typing import Any, NamedTuple
 
 if __package__:
     from .model_config import ModelCatalog
+elif sys.flags.safe_path:
+    # Codex launches this script with -I, which omits its own directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from model_config import ModelCatalog
+    finally:
+        sys.path.pop(0)
 else:
     from model_config import ModelCatalog
 

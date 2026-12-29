@@ -826,6 +826,14 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(meta["model"], "kimi-k3.2-flash")
             self.assertEqual(json.loads(body)["params"]["reasoningEffort"], effort)
 
+    def test_codex_isolated_startup(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(MCP_SERVER), "--help"],
+            cwd=self.tmp_path, capture_output=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"--dsh-bin", result.stdout)
+
     def test_handshake_tools_and_unknown_method(self) -> None:
         client = self._new_client()
         try:
