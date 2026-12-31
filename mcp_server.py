@@ -500,10 +500,20 @@ def _summarize_tool_args(tool_name: str, raw_args: Any, max_len: int = 200) -> s
             if headers:
                 return _clip_text("; ".join(headers), max_len)
             return f"<patch {len(patch_text)} chars>"
+    desc = args.get("description")
+    desc_clean = " ".join(desc.split()) if isinstance(desc, str) and desc.strip() else ""
+    primary = ""
     for key in ("file_path", "path", "Path", "command", "cmd", "pattern", "query", "url"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
-            return _clip_text(f"{key}={val.strip()}", max_len)
+            primary = f"{key}={val.strip()}"
+            break
+    if desc_clean and primary:
+        return _clip_text(f"desc={desc_clean} | {primary}", max_len)
+    if desc_clean:
+        return _clip_text(f"desc={desc_clean}", max_len)
+    if primary:
+        return _clip_text(primary, max_len)
     try:
         return _clip_text(json.dumps(args, ensure_ascii=False), max_len)
     except TypeError:
@@ -612,6 +622,7 @@ def _read_task_trace(
 
     total_events = 0
     matched_events = 0
+    call_ok: dict[str, bool] = {}
     # 仍需扫描到文件末尾以精确计数，只保留 tail 的末尾或 outline 的开头。
     candidates: deque[dict[str, Any]] = deque(maxlen=effective_limit)
     with log_path.open("r", encoding="utf-8", errors="replace") as fp:
@@ -626,11 +637,27 @@ def _read_task_trace(
             if not isinstance(frame, dict):
                 continue
             total_events += 1
+            if frame.get("method") == "session.event":
+                params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+                raw_ev = params.get("event")
+                if isinstance(raw_ev, dict) and raw_ev.get("type") == "tool/result":
+                    data = raw_ev.get("data") if isinstance(raw_ev.get("data"), dict) else {}
+                    msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                    call_id = data.get("callId") or msg.get("toolCallId")
+                    is_err = bool(data.get("isError") or msg.get("isError"))
+                    if isinstance(call_id, str) and call_id:
+                        call_ok[call_id] = not is_err
             ev = _extract_trace_event(frame, mode)
             if ev is not None:
                 matched_events += 1
                 if mode == "tail" or len(candidates) < effective_limit:
                     candidates.append(ev)
+
+    for ev in candidates:
+        if ev.get("type") == "tool/call":
+            cid = ev.get("call_id")
+            if isinstance(cid, str) and cid in call_ok:
+                ev["ok"] = call_ok[cid]
 
     selected: list[dict[str, Any]] = []
     used_chars = 0
@@ -1120,13 +1147,213 @@ def _extract_symbols_from_diff(
     return only_added, modified, only_removed, public_touched
 
 
-def _extract_symbol_diff(diff_text: str, symbol: str) -> str:
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+_FALLBACK_DECL_RE = re.compile(
+    r"^\s*(?:(?:pub(?:\s*\([^)]*\))?|export|default|static|async|unsafe|abstract|final|"
+    r"public|private|protected|local|extern|const)\s+)*+"
+    r"(?:func|fn|def|class_name|class|struct|enum|trait|impl|interface|function)\s+"
+    r"(?:<[^>]*>\s+)?([A-Za-z_$][\w$]*)"
+)
+
+
+def _normalize_eol(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
+def _line_indent(line: str) -> int:
+    return len(line[: len(line) - len(line.lstrip(" \t"))].expandtabs(4))
+
+
+def _annotate_unified_diff_hunks(
+    path: str,
+    diff_lines: list[str],
+    old_lines: list[str],
+    new_lines: list[str],
+    *,
+    is_deleted: bool,
+    max_scan: int = 400,
+) -> list[str]:
+    if _SYMBOL_PATTERNS_BY_SUFFIX.get(_path_suffix(path)) is None:
+        return diff_lines
+    src = old_lines if is_deleted else new_lines
+    sym_cache: dict[int, bool] = {}
+    out = list(diff_lines)
+    total = len(diff_lines)
+
+    for i, ln in enumerate(diff_lines):
+        m = _HUNK_HEADER_RE.match(ln)
+        if not m or m.group(5).strip():
+            continue
+        start_1based = int(m.group(1) if is_deleted else m.group(3))
+        ctx_min_indent: int | None = None
+        substantive_indent: int | None = None
+        first_changed_indent: int | None = None
+
+        j = i + 1
+        while j < total and not diff_lines[j].startswith("@@"):
+            hln = diff_lines[j]
+            j += 1
+            if not hln or hln.startswith("\\"):
+                continue
+            prefix = hln[0]
+            if prefix == " ":
+                body = hln[1:]
+                if body.strip():
+                    ind = _line_indent(body)
+                    ctx_min_indent = ind if ctx_min_indent is None else min(ctx_min_indent, ind)
+            elif prefix in ("+", "-"):
+                body = hln[1:]
+                stripped = body.strip()
+                if stripped:
+                    ind = _line_indent(body)
+                    if first_changed_indent is None:
+                        first_changed_indent = ind
+                    if not stripped.startswith(("}", "]", ")")):
+                        substantive_indent = ind
+                        break
+
+        if substantive_indent is not None:
+            target_indent: int | None = (
+                substantive_indent
+                if ctx_min_indent is None
+                else min(ctx_min_indent, substantive_indent)
+            )
+        elif ctx_min_indent is not None:
+            target_indent = ctx_min_indent
+        else:
+            target_indent = first_changed_indent
+
+        if target_indent is not None and target_indent > 0 and start_1based > 1:
+            hi = min(start_1based - 2, len(src) - 1)
+            lo = max(0, start_1based - 1 - max_scan)
+            for idx in range(hi, lo - 1, -1):
+                src_ln = src[idx]
+                if not src_ln.strip():
+                    continue
+                if _line_indent(src_ln) < target_indent:
+                    hit = sym_cache.get(idx)
+                    if hit is None:
+                        hit = _match_symbol(path, src_ln) is not None
+                        sym_cache[idx] = hit
+                    if hit:
+                        eol = "\n" if ln.endswith("\n") else ""
+                        base = ln[:-1] if eol else ln
+                        out[i] = f"{base.rstrip()} {src_ln.strip()}{eol}"
+                        break
+    return out
+
+
+def _infer_path_from_diff(diff_text: str) -> str:
+    fallback = ""
+    for ln in diff_text.splitlines():
+        if ln.startswith("+++ "):
+            cand = ln[4:].split("\t", 1)[0].strip()
+            if cand and cand != "/dev/null":
+                if cand.startswith(("a/", "b/")):
+                    cand = cand[2:]
+                return cand
+        elif ln.startswith("--- ") and not fallback:
+            cand = ln[4:].split("\t", 1)[0].strip()
+            if cand and cand != "/dev/null":
+                if cand.startswith(("a/", "b/")):
+                    cand = cand[2:]
+                fallback = cand
+    return fallback
+
+
+def _match_decl_for_slice(effective_path: str, body: str) -> str | None:
+    if _SYMBOL_PATTERNS_BY_SUFFIX.get(_path_suffix(effective_path)) is not None:
+        return _match_symbol_name(effective_path, body)
+    m = _FALLBACK_DECL_RE.match(body)
+    return m.group(1) if m else None
+
+
+def _diff_line_body(ln: str) -> str:
+    return ln[1:] if ln.startswith(("+", "-", " ")) else ln
+
+
+def _merge_slice_ranges(
+    ranges: list[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    if not ranges:
+        return []
+    ordered = sorted(ranges, key=lambda item: (item[0], item[1]))
+    merged: list[tuple[int, int, str]] = [ordered[0]]
+    for s, e, ctx in ordered[1:]:
+        ps, pe, pctx = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e), pctx or ctx)
+        else:
+            merged.append((s, e, ctx))
+    return merged
+
+
+def _find_decl_ranges(
+    effective_path: str,
+    body_lines: list[str],
+    symbol: str,
+) -> list[tuple[int, int, str]]:
+    raw_ranges: list[tuple[int, int, str]] = []
+    n = len(body_lines)
+    for d_idx, ln in enumerate(body_lines):
+        if ln.startswith("\\"):
+            continue
+        body = _diff_line_body(ln)
+        if _match_decl_for_slice(effective_path, body) != symbol:
+            continue
+        decl_indent = _line_indent(body)
+        in_same_decl = True
+        end_idx = n
+        for k in range(d_idx + 1, n):
+            kln = body_lines[k]
+            if kln.startswith("\\"):
+                continue
+            kbody = _diff_line_body(kln)
+            ksym = _match_decl_for_slice(effective_path, kbody)
+            if in_same_decl:
+                if ksym == symbol:
+                    continue
+                in_same_decl = False
+            if ksym is not None and _line_indent(kbody) <= decl_indent:
+                end_idx = k
+                break
+        if end_idx < n:
+            while end_idx > d_idx + 1 and not _diff_line_body(body_lines[end_idx - 1]).strip():
+                end_idx -= 1
+        s = max(0, d_idx - 3)
+        raw_ranges.append((s, end_idx, body.strip()))
+    return _merge_slice_ranges(raw_ranges)
+
+
+def _format_sub_hunk_header(
+    body_lines: list[str],
+    positions: list[tuple[int, int]],
+    old_start: int,
+    new_start: int,
+    s: int,
+    e: int,
+    ctx: str,
+) -> str:
+    sub = body_lines[s:e]
+    pre_old, pre_new = positions[s]
+    sub_old_count = sum(1 for ln in sub if not ln.startswith(("+", "\\")))
+    sub_new_count = sum(1 for ln in sub if not ln.startswith(("-", "\\")))
+    sub_old_start = 0 if (sub_old_count == 0 and old_start == 0) else pre_old
+    sub_new_start = 0 if (sub_new_count == 0 and new_start == 0) else pre_new
+    if ctx:
+        return f"@@ -{sub_old_start},{sub_old_count} +{sub_new_start},{sub_new_count} @@ {ctx}"
+    return f"@@ -{sub_old_start},{sub_old_count} +{sub_new_start},{sub_new_count} @@"
+
+
+def _extract_symbol_diff(diff_text: str, symbol: str, path: str = "") -> str:
     pattern = re.compile(rf"\b{re.escape(symbol)}\b")
     lines = diff_text.splitlines()
     if not lines:
         return ""
 
-    # 若含 @@ 块，按块过滤；否则按符号定义段过滤（适用于整文件新增）
+    effective_path = path or _infer_path_from_diff(diff_text)
+
+    # 若含 @@ 块，按块过滤并对大块做符号级切片；否则按符号定义段过滤（适用于整文件新增）
     if any(ln.startswith("@@") for ln in lines):
         header_lines: list[str] = []
         blocks: list[list[str]] = []
@@ -1147,17 +1374,88 @@ def _extract_symbol_diff(diff_text: str, symbol: str) -> str:
             return ""
         out_lines = [*header_lines]
         for blk in matched:
-            out_lines.extend(blk)
+            hunk_header = blk[0]
+            body_lines = blk[1:]
+            hm = _HUNK_HEADER_RE.match(hunk_header)
+            old_start = int(hm.group(1)) if hm else 0
+            new_start = int(hm.group(3)) if hm else 0
+            orig_ctx = hm.group(5).strip() if hm else ""
+
+            positions: list[tuple[int, int]] = []
+            if hm:
+                old_ln, new_ln = old_start, new_start
+                for ln in body_lines:
+                    positions.append((old_ln, new_ln))
+                    if ln.startswith("\\"):
+                        continue
+                    if ln.startswith("+"):
+                        new_ln += 1
+                    elif ln.startswith("-"):
+                        old_ln += 1
+                    else:
+                        old_ln += 1
+                        new_ln += 1
+
+            decl_ranges = _find_decl_ranges(effective_path, body_lines, symbol)
+            if decl_ranges:
+                if (
+                    len(decl_ranges) == 1
+                    and decl_ranges[0][0] == 0
+                    and decl_ranges[0][1] == len(body_lines)
+                ):
+                    out_lines.extend(blk)
+                else:
+                    for s, e, decl_text in decl_ranges:
+                        if hm:
+                            hdr = _format_sub_hunk_header(
+                                body_lines, positions, old_start, new_start, s, e, decl_text
+                            )
+                        else:
+                            hdr = f"@@ {decl_text} @@"
+                        out_lines.append(hdr)
+                        out_lines.extend(body_lines[s:e])
+            elif len(body_lines) <= 80 or pattern.search(hunk_header):
+                out_lines.extend(blk)
+            else:
+                n = len(body_lines)
+                win_ranges = _merge_slice_ranges(
+                    [
+                        (max(0, idx - 5), min(n, idx + 6), orig_ctx)
+                        for idx, ln in enumerate(body_lines)
+                        if pattern.search(ln)
+                    ]
+                )
+                for s, e, ctx in win_ranges:
+                    if hm:
+                        hdr = _format_sub_hunk_header(
+                            body_lines, positions, old_start, new_start, s, e, ctx
+                        )
+                    else:
+                        hdr = hunk_header
+                    out_lines.append(hdr)
+                    out_lines.extend(body_lines[s:e])
         return "\n".join(out_lines)
 
-    # 无 @@ 块（如 Add File）：按顶层 func/def/class 分段匹配
+    # 无 @@ 块（如 write_file / Add File）：跳过文件头后做缩进感知符号切片
+    header_lines = []
+    idx_start = 0
+    while idx_start < len(lines) and lines[idx_start].startswith(("+++ ", "--- ")):
+        header_lines.append(lines[idx_start])
+        idx_start += 1
+    body_lines = lines[idx_start:]
+    decl_ranges = _find_decl_ranges(effective_path, body_lines, symbol)
+    if decl_ranges:
+        out_lines = [*header_lines]
+        for s, e, decl_text in decl_ranges:
+            out_lines.append(f"@@ {decl_text} @@")
+            out_lines.extend(body_lines[s:e])
+        return "\n".join(out_lines)
+
     matched_sections: list[str] = []
     section: list[str] = []
-    for ln in lines:
-        body = ln[1:] if ln.startswith(("+", "-", " ")) else ln
-        is_decl = bool(
-            re.match(r"^(?:static\s+)?func\s+|^(?:async\s+)?def\s+|^class(?:_name)?\s+", body)
-        )
+    for ln in body_lines:
+        body = _diff_line_body(ln)
+        is_decl = not ln.startswith("\\") and _match_decl_for_slice(effective_path, body) is not None
         if is_decl and section:
             if any(pattern.search(x) for x in section):
                 matched_sections.append("\n".join(section))
@@ -1166,7 +1464,10 @@ def _extract_symbol_diff(diff_text: str, symbol: str) -> str:
             section.append(ln)
     if section and any(pattern.search(x) for x in section):
         matched_sections.append("\n".join(section))
-    return "\n...\n".join(matched_sections)
+    if not matched_sections:
+        return ""
+    joined = "\n...\n".join(matched_sections)
+    return "\n".join([*header_lines, joined]) if header_lines else joined
 
 
 def _parse_apply_patch(patch_text: str, repo_root: Path, cwd: Path) -> list[dict[str, Any]]:
@@ -1280,6 +1581,7 @@ class FileChangeRecord:
     added: int = 0
     removed: int = 0
     diffs: list[str] = field(default_factory=list)
+    old_lines: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1523,25 +1825,29 @@ def _workspace_delta(
 
         if not existed_before and not existed_after:
             continue
-        if existed_before and existed_after and a is not None and b is not None and a == b:
+        a_norm = _normalize_eol(a) if a is not None else None
+        b_norm = _normalize_eol(b) if b is not None else None
+        if existed_before and existed_after and a_norm is not None and b_norm is not None and a_norm == b_norm:
             continue
 
         action = "added" if not existed_before else "deleted" if not existed_after else "modified"
         item: dict[str, Any] = {"path": path, "action": action}
-        if a is not None and b is not None:
-            lines = list(
-                difflib.unified_diff(
-                    a.decode("utf-8", "replace").splitlines(keepends=True),
-                    b.decode("utf-8", "replace").splitlines(keepends=True),
-                    path,
-                    path,
-                )
+        if a_norm is not None and b_norm is not None:
+            a_lines = a_norm.decode("utf-8", "replace").splitlines(keepends=True)
+            b_lines = b_norm.decode("utf-8", "replace").splitlines(keepends=True)
+            lines = list(difflib.unified_diff(a_lines, b_lines, path, path))
+            lines = _annotate_unified_diff_hunks(
+                path, lines, a_lines, b_lines, is_deleted=(action == "deleted")
             )
             item.update(
-                diff="".join(lines),
+                diff="".join(ln if ln.endswith("\n") else ln + "\n" for ln in lines),
                 added=sum(x.startswith("+") for x in lines[2:]),
                 removed=sum(x.startswith("-") for x in lines[2:]),
             )
+            if action == "modified":
+                item["old_lines"] = len(a_lines)
+        elif action == "modified" and a_norm is not None:
+            item["old_lines"] = len(a_norm.decode("utf-8", "replace").splitlines(keepends=True))
         records.append(item)
     return records
 
@@ -1554,6 +1860,7 @@ class FileChangeSnapshot:
     removed: int
     diffs: tuple[str, ...]
     from_workspace: bool
+    old_lines: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1590,6 +1897,13 @@ class TaskChanges:
             }
             if rec.from_workspace:
                 summary["source"] = "workspace"
+            if (
+                rec.action == "modified"
+                and rec.old_lines is not None
+                and rec.old_lines >= 30
+                and rec.removed / rec.old_lines >= 0.8
+            ):
+                summary["rewritten"] = True
             files.append(summary)
             diffs_by_path.append((rec.path, combined))
         return cls(
@@ -1642,7 +1956,7 @@ class TaskChanges:
         for p, diff_text in self.diffs_by_path:
             if not _matches_path(p):
                 continue
-            chunk = _extract_symbol_diff(diff_text, symbol) if symbol else diff_text
+            chunk = _extract_symbol_diff(diff_text, symbol, path=p) if symbol else diff_text
             if chunk.strip():
                 parts.append(f"=== {p} ===\n{chunk}")
         if not parts:
@@ -2444,6 +2758,8 @@ class DshSdkWorker:
                 rec.action = "deleted"
             rec.added += added
             rec.removed += removed
+            if item.get("old_lines") is not None and rec.old_lines is None:
+                rec.old_lines = int(item["old_lines"])
             if diff_text:
                 encoded_len = len(diff_text.encode("utf-8", errors="ignore"))
                 if self._diff_bytes + encoded_len <= MAX_DIFF_BYTES_PER_TASK:
@@ -3168,6 +3484,7 @@ class DshSdkWorker:
                 removed=r.removed,
                 diffs=tuple(r.diffs),
                 from_workspace=r.path in self._workspace_paths,
+                old_lines=r.old_lines,
             )
             for r in self._file_changes.values()
         )

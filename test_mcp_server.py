@@ -3276,5 +3276,417 @@ class SymbolExtractionTests(unittest.TestCase):
         self.assertFalse(migration_summary["public_api_touched"])
         self.assertFalse(migration_summary["files"][0]["public_api_touched"])
 
+    def test_p1_eol_normalization_and_no_trailing_newline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "eol_repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            eol_only = root / "eol_only.py"
+            modified = root / "mod.py"
+            eol_only.write_bytes(b"def keep():\n    return 1\n")
+            modified.write_bytes(
+                b"def unchanged():\n    return 0\n\n"
+                b"def target():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n    return a + b + c + d\n"
+            )
+            no_nl = root / "no_nl.txt"
+            no_nl.write_bytes(b"alpha")
+            subprocess.run(["git", "-c", "core.autocrlf=false", "add", "."], cwd=root, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+                cwd=root, check=True,
+            )
+            before = mcp_server._workspace_state(root)
+            # EOL-only CRLF change must be ignored completely
+            eol_only.write_bytes(b"def keep():\r\n    return 1\r\n")
+            # 1-line edit written with CRLF against LF git blob
+            modified.write_bytes(
+                b"def unchanged():\r\n    return 0\r\n\r\n"
+                b"def target():\r\n    a = 1\r\n    b = 2\r\n    c = 3\r\n    d = 99\r\n    return a + b + c + d\r\n"
+            )
+            no_nl.write_bytes(b"beta\n")
+            after = mcp_server._workspace_state(root)
+            changes = mcp_server._workspace_delta(before, after)
+            by_path = {c["path"]: c for c in changes}
+            self.assertNotIn("eol_only.py", by_path)
+            mod = by_path["mod.py"]
+            self.assertEqual(mod["added"], 1)
+            self.assertEqual(mod["removed"], 1)
+            self.assertEqual(mod["old_lines"], 9)
+            added_syms, modified_syms, removed_syms, _ = mcp_server._extract_symbols_from_diff(
+                "mod.py", mod["diff"]
+            )
+            self.assertEqual(added_syms, [])
+            self.assertEqual(removed_syms, [])
+            self.assertEqual(modified_syms, ["target"])
+            # No-trailing-newline line must not concatenate onto the next diff line
+            self.assertIn("-alpha\n+beta\n", by_path["no_nl.txt"]["diff"])
+
+    def test_p2_hunk_header_annotation_rust_and_python(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "hunk_repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            rs_orig = (
+                "pub struct Store {\n"
+                "    value: i32,\n"
+                "}\n\n"
+                "impl Store {\n"
+                "    fn read(&self) -> i32 {\n"
+                "        let a = 1;\n"
+                "        let b = 2;\n"
+                "        let c = 3;\n"
+                "        let d = 4;\n"
+                "        self.value + a + b + c + d\n"
+                "    }\n"
+                "    fn write(&mut self, v: i32) {\n"
+                "        self.value = v;\n"
+                "    }\n\n"
+                "    pub fn settings(&self) -> i32 {\n"
+                "        let x = 1;\n"
+                "        let y = 2;\n"
+                "        let z = 3;\n"
+                "        let w = 4;\n"
+                "        let q = self.value + x;\n"
+                "        q + y + z + w\n"
+                "    }\n"
+                "}\n\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test]\n"
+                "    fn settings_and_journal_roundtrip() {\n"
+                "        let a = 1;\n"
+                "        let b = 2;\n"
+                "        let c = 3;\n"
+                "        let d = 4;\n"
+                "        assert_eq!(a + b + c + d, 10);\n"
+                "    }\n"
+                "}\n"
+            )
+            py_orig = (
+                "class Service:\n"
+                "    def first(self):\n"
+                "        a = 1\n"
+                "        b = 2\n"
+                "        c = 3\n"
+                "        d = 4\n"
+                "        e = 5\n"
+                "        return a + b + c + d + e\n"
+                "\n"
+                "    def second(self):\n"
+                "        p = 1\n"
+                "        q = 2\n"
+                "        r = 3\n"
+                "        s = 4\n"
+                "        t = 5\n"
+                "        return p + q + r + s + t\n"
+            )
+            rs_path = root / "storage.rs"
+            py_path = root / "service.py"
+            rs_path.write_text(rs_orig, encoding="utf-8", newline="\n")
+            py_path.write_text(py_orig, encoding="utf-8", newline="\n")
+            subprocess.run(["git", "-c", "core.autocrlf=false", "add", "."], cwd=root, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+                cwd=root, check=True,
+            )
+            before = mcp_server._workspace_state(root)
+            rs_new = (
+                rs_orig
+                .replace("        self.value = v;\n", "        self.value = v + 1;\n")
+                .replace("        q + y + z + w\n", "        q + y + z + w + 1\n")
+                .replace(
+                    "        assert_eq!(a + b + c + d, 10);\n    }\n}\n",
+                    "        assert_eq!(a + b + c + d, 10);\n    }\n\n"
+                    "    #[test]\n"
+                    "    fn added_case() {\n"
+                    "        assert_eq!(2 + 2, 4);\n"
+                    "    }\n}\n",
+                )
+            )
+            py_new = py_orig.replace("return p + q + r + s + t", "return p + q + r + s + t + 1")
+            rs_path.write_text(rs_new, encoding="utf-8", newline="\n")
+            py_path.write_text(py_new, encoding="utf-8", newline="\n")
+            after = mcp_server._workspace_state(root)
+            by_path = {c["path"]: c for c in mcp_server._workspace_delta(before, after)}
+
+            rs_diff = by_path["storage.rs"]["diff"]
+            rs_headers = [ln for ln in rs_diff.splitlines() if ln.startswith("@@")]
+            self.assertEqual(len(rs_headers), 3, rs_diff)
+            self.assertIn("impl Store {", rs_headers[0])
+            self.assertNotIn("fn read", rs_headers[0])
+            self.assertIn("pub fn settings(&self) -> i32 {", rs_headers[1])
+            self.assertIn("mod tests {", rs_headers[2])
+            self.assertNotIn("settings_and_journal_roundtrip", rs_headers[2])
+            rs_added, rs_mod, rs_rem, rs_pub = mcp_server._extract_symbols_from_diff(
+                "storage.rs", rs_diff
+            )
+            self.assertEqual(rs_added, ["added_case"])
+            self.assertEqual(rs_rem, [])
+            self.assertIn("settings", rs_mod)
+            self.assertIn("Store", rs_mod)
+            self.assertNotIn("read", rs_mod)
+            self.assertNotIn("settings_and_journal_roundtrip", rs_mod)
+            self.assertTrue(rs_pub)
+
+            py_diff = by_path["service.py"]["diff"]
+            py_headers = [ln for ln in py_diff.splitlines() if ln.startswith("@@")]
+            self.assertEqual(len(py_headers), 1, py_diff)
+            self.assertIn("def second(self):", py_headers[0])
+            _, py_mod, _, _ = mcp_server._extract_symbols_from_diff("service.py", py_diff)
+            self.assertEqual(py_mod, ["second"])
+
+    def test_p3_intra_hunk_symbol_slicing_and_call_sites(self) -> None:
+        # 1) 300+ line newly added Rust file with @@ -0,0 +1,N @@
+        body: list[str] = ["pub struct Manager;", "", "impl Manager {"]
+        for idx in range(25):
+            name = "spawn_session" if idx == 12 else f"helper_{idx}"
+            body.extend([
+                f"    pub fn {name}(&self) -> usize {{",
+                f"        let a = {idx};",
+                "        let b = a + 1;",
+                "        let c = b + 2;",
+                "        let d = c + 3;",
+                "        let e = d + 4;",
+                "        let f = e + 5;",
+                "        let g = f + 6;",
+                "        let h = g + 7;",
+                "        let i = h + 8;",
+                "        let j = i + 9;",
+                "        j",
+                "    }",
+                "",
+            ])
+        body.append("}")
+        self.assertGreater(len(body), 300)
+        full_diff = (
+            "--- /dev/null\n"
+            "+++ b/src/manager.rs\n"
+            f"@@ -0,0 +1,{len(body)} @@\n"
+            + "\n".join("+" + ln for ln in body)
+            + "\n"
+        )
+        sliced_explicit = mcp_server._extract_symbol_diff(
+            full_diff, "spawn_session", path="src/manager.rs"
+        )
+        sliced_inferred = mcp_server._extract_symbol_diff(full_diff, "spawn_session")
+        self.assertEqual(sliced_explicit, sliced_inferred)
+        self.assertIn("pub fn spawn_session(&self) -> usize {", sliced_explicit)
+        self.assertIn("@@ -0,0 +", sliced_explicit)
+        self.assertNotIn("helper_0", sliced_explicit)
+        self.assertNotIn("helper_24", sliced_explicit)
+        self.assertLess(len(sliced_explicit), len(full_diff) // 5)
+
+        # 2) Write-file style diff without @@ headers
+        no_hunk_diff = "+++ src/manager.rs\n" + "\n".join("+" + ln for ln in body) + "\n"
+        sliced_no_hunk = mcp_server._extract_symbol_diff(no_hunk_diff, "spawn_session")
+        self.assertIn("@@ pub fn spawn_session(&self) -> usize { @@", sliced_no_hunk)
+        self.assertNotIn("helper_0", sliced_no_hunk)
+        self.assertLess(len(sliced_no_hunk), len(no_hunk_diff) // 5)
+
+        # 3) Signature change with consecutive -/+ declarations of the same symbol
+        sig_diff = (
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,10 +1,10 @@\n"
+            " pub fn before() {\n"
+            "     one();\n"
+            " }\n"
+            "-pub fn target(a: i32) {\n"
+            "+pub fn target(a: i32, b: i32) {\n"
+            "     use_val(a);\n"
+            " }\n"
+            " pub fn after() {\n"
+            "     two();\n"
+            " }\n"
+        )
+        sig_slice = mcp_server._extract_symbol_diff(sig_diff, "target")
+        self.assertIn("-pub fn target(a: i32) {", sig_slice)
+        self.assertIn("+pub fn target(a: i32, b: i32) {", sig_slice)
+        self.assertIn("use_val(a);", sig_slice)
+        self.assertNotIn("two();", sig_slice)
+
+        # 4) Call-site-only references: small hunk kept whole, huge hunk windowed
+        small_call_lines = [" line " + str(i) for i in range(10)]
+        small_call_lines[5] = "+    do_magic();"
+        small_call_diff = (
+            "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,10 +1,10 @@\n"
+            + "\n".join(small_call_lines)
+        )
+        self.assertEqual(
+            mcp_server._extract_symbol_diff(small_call_diff, "do_magic"),
+            small_call_diff,
+        )
+
+        big_call_lines = [" line " + str(i) for i in range(120)]
+        big_call_lines[60] = "+    do_magic();"
+        big_call_diff = (
+            "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,120 +1,120 @@\n"
+            + "\n".join(big_call_lines)
+        )
+        big_slice = mcp_server._extract_symbol_diff(big_call_diff, "do_magic")
+        self.assertIn("+    do_magic();", big_slice)
+        self.assertIn("@@ -56,10 +56,11 @@", big_slice)
+        self.assertNotIn("line 0\n", big_slice)
+        self.assertNotIn("line 119", big_slice)
+        self.assertLess(len(big_slice), len(big_call_diff) // 3)
+
+    def test_p4_trace_description_summary_and_ok_pairing(self) -> None:
+        # _summarize_tool_args description priority & max_len clipping
+        both = mcp_server._summarize_tool_args(
+            "bash",
+            {"description": "Run   unit\ntests", "command": "python -m unittest"},
+        )
+        self.assertEqual(both, "desc=Run unit tests | command=python -m unittest")
+        clipped = mcp_server._summarize_tool_args(
+            "bash",
+            {"description": "A" * 100, "command": "echo hi"},
+            max_len=40,
+        )
+        self.assertEqual(len(clipped), 40)
+        self.assertTrue(clipped.endswith("..."))
+        desc_only = mcp_server._summarize_tool_args("custom", {"description": "Check state"})
+        self.assertEqual(desc_only, "desc=Check state")
+        no_desc = mcp_server._summarize_tool_args("bash", {"command": "git status"})
+        self.assertEqual(no_desc, "command=git status")
+
+        # _read_task_trace ok pairing in outline and tail modes
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "p4_trace.jsonl"
+            frames = [
+                {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/call",
+                            "data": {"callId": "c1", "name": "bash", "arguments": {"description": "ok step", "command": "echo 1"}},
+                        }
+                    },
+                },
+                {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/result",
+                            "data": {"isError": False, "message": {"toolCallId": "c1", "content": "SECRET_BODY_OK"}},
+                        }
+                    },
+                },
+                {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/call",
+                            "data": {"callId": "c2", "name": "bash", "arguments": {"command": "false"}},
+                        }
+                    },
+                },
+                {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/result",
+                            "data": {"callId": "c2", "isError": True, "content": "boom"},
+                        }
+                    },
+                },
+                {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/call",
+                            "data": {"callId": "c3", "name": "read", "arguments": {"path": "a.py"}},
+                        }
+                    },
+                },
+            ]
+            log.write_text("\n".join(json.dumps(f) for f in frames) + "\n", encoding="utf-8")
+
+            for mode in ("outline", "tail"):
+                trace = mcp_server._read_task_trace("t-p4", log, mode=mode, limit=50, max_chars=8000)
+                calls = {ev["call_id"]: ev for ev in trace["events"] if ev["type"] == "tool/call"}
+                self.assertIs(calls["c1"]["ok"], True)
+                self.assertEqual(calls["c1"]["args_preview"], "desc=ok step | command=echo 1")
+                self.assertNotIn("SECRET_BODY_OK", json.dumps(calls["c1"]))
+                self.assertIs(calls["c2"]["ok"], False)
+                self.assertNotIn("ok", calls["c3"])
+                if mode == "outline":
+                    results = [ev for ev in trace["events"] if ev["type"] == "tool/result"]
+                    self.assertEqual([r["call_id"] for r in results], ["c2"])
+
+            # Char budget still respected after adding ok fields
+            tiny = mcp_server._read_task_trace("t-p4", log, mode="tail", limit=50, max_chars=180)
+            self.assertTrue(tiny["truncated"])
+            self.assertLess(tiny["returned"], tiny["matched_events"])
+
+    def test_p5_rewritten_flag_thresholds(self) -> None:
+        cases = [
+            ("rewritten_exact.py", "modified", 30, 24, True),
+            ("rewritten_full.py", "modified", 100, 95, True),
+            ("small_file.py", "modified", 29, 29, False),
+            ("partial_edit.py", "modified", 100, 79, False),
+            ("added_file.py", "added", 100, 100, False),
+            ("unknown_old.py", "modified", None, 90, False),
+        ]
+        records = tuple(
+            mcp_server.FileChangeSnapshot(
+                path=path,
+                action=action,
+                added=10,
+                removed=removed,
+                diffs=("",),
+                from_workspace=True,
+                old_lines=old_lines,
+            )
+            for path, action, old_lines, removed, _ in cases
+        )
+        summary = json.loads(
+            mcp_server.TaskChanges.from_snapshot(
+                mcp_server.ChangesSnapshot(task_id="t-p5", records=records)
+            ).format_changes(detail="summary")
+        )
+        by_path = {f["path"]: f for f in summary["files"]}
+        for path, _, _, _, expected in cases:
+            if expected:
+                self.assertIs(by_path[path].get("rewritten"), True, path)
+            else:
+                self.assertNotIn("rewritten", by_path[path], path)
+
+        # Verify FileChangeRecord -> _commit_write_records_locked -> _changes_view_locked propagation
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "p5_worker"
+            root.mkdir()
+            worker = mcp_server.DshSdkWorker(
+                task_id="t-p5w",
+                session_id="s-p5w",
+                resumed_from_disk=False,
+                agent_mode="minimal",
+                reasoning_effort="low",
+                provider="p",
+                model="m",
+                mode="workspace-write",
+                cwd=root,
+                add_dirs=[],
+                label=None,
+                repo_root=root,
+                log_dir=Path(td) / "logs",
+                dsh_argv=["dsh"],
+            )
+            try:
+                with worker.cond:
+                    worker._commit_write_records_locked(
+                        [{"path": "big.py", "action": "modified", "added": 5, "removed": 35, "old_lines": 40, "diff": ""}]
+                    )
+                    worker._commit_write_records_locked(
+                        [{"path": "big.py", "action": "modified", "added": 1, "removed": 1, "old_lines": 999, "diff": ""}]
+                    )
+                    view = worker._changes_view_locked()
+                data = json.loads(view.format_changes(detail="summary"))
+                self.assertEqual(view.snapshot.records[0].old_lines, 40)
+                self.assertIs(data["files"][0].get("rewritten"), True)
+            finally:
+                worker.close(graceful=False)
+
 if __name__ == "__main__":
     unittest.main()

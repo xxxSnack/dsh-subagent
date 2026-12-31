@@ -41,13 +41,13 @@
 - **旁路审查（`dsh_changes`）**：
   - 写任务结束后补查仓库内 Git 跟踪及未忽略的新文件。`source=workspace` 表示期间观察到的变化，可能含并发编辑。忽略文件、仓库外目录和取消任务需另行核对。大文件或二进制文件可能只有路径。
   - 活动任务与已归档任务（最多保留 128 条 / 1 小时）均可查询；`task_id` 必填；
-  - `detail` 默认为 `summary`（返回改动文件、增删行数、多语言符号变更（Python/GDScript、Rust、JS/TS、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell）、是否触及持久化或公开 API），设为 `diff` 时可配合 `path`、`symbol`（按函数/类/变量/信号名过滤）与 `max_chars`（默认 12000，0 表示不截断）提取局部变更。
+  - `detail` 默认为 `summary`（返回改动文件、增删行数、多语言符号变更（Python/GDScript、Rust、JS/TS、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell）、是否触及持久化或公开 API，并在旧文件 ≥30 行且删除占比 ≥80% 时标记 `rewritten: true`），工作区 diff 自动做 CRLF/LF 归一化并标注 hunk 所属声明；设为 `diff` 时可配合 `path`、`symbol`（按函数/类/变量/信号名做符号级切片，覆盖大 hunk 与整文件新增）与 `max_chars`（默认 12000，0 表示不截断）提取局部变更。
 - **挂起交互（`dsh_approve` / `dsh_answer`）**：
   - 遇到 `needs_approval` 或 `needs_input` 时先请用户确认，再按报告中的 `request_id` 调用对应接口原地续跑；
   - `dsh_approve` 的 `decision` 可选 `allow`、`reject`、`cancel`；`dsh_answer` 传入 `answers=[{"id":"q1","selected":["A"],"custom":"..."}]`（或设 `cancelled=true` 取消）；
   - 两者的 `wait` 参数默认 `true`（等待上限 900 秒）；若同时处理多个挂起任务，请设 `wait=false`，全部处理后再统一调用 `dsh_wait`。
 - **任务管理与冷却保护（`dsh_manage`）**：
-  - 支持 `list`（查看活动任务的 `phase`、读写与重复读次数、改动文件数及 `usage`）、`status`（查询当前或已归档任务报告）、`cancel`（取消指定任务，不会回滚已写入文件）、`cancel_all`（取消全部活动任务）、`metrics`（查看 control/dispatch/wait 三类线程池活跃数、`max_queue_wait_ms` 及写锁状态）；
+  - 支持 `list`（查看活动任务的 `phase`、读写与重复读次数、改动文件数及 `usage`）、`status`（查询当前或已归档任务报告）、`cancel`（取消指定任务，不会回滚已写入文件）、`cancel_all`（取消全部活动任务）、`metrics`（查看 control/dispatch/wait 三类线程池活跃数、`max_queue_wait_ms` 及写锁状态）、`trace`（有界读取 `.jsonl` 高信号轨迹 `tail`/`outline`，工具参数优先保留 `description` 并为 `tool/call` 配对 `ok` 状态，不含思考链与结果体，不受冷却限制）；
   - **防轮询冷却**：任务处于 `running` 状态时，连续调用 `list` 或对同一运行中任务连续调用 `status` 会触发 120 秒冷却并提示改用 `dsh_wait`；终态查询、`cancel`、`cancel_all` 和 `metrics` 永不受冷却限制；
   - 客户端发送 `notifications/cancelled` 取消等待中的 `dsh_run` 时会一并取消关联任务；取消 `dsh_wait` 时只会中止等待。
 
