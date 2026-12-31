@@ -41,6 +41,35 @@ function makeUserQuestionError(message, code, cause) {
   return err;
 }
 
+function anySignal(signals) {
+  // why: AbortSignal.any 需要 Node.js >= 20.3；低版本（如 Node 18 LTS）回退到手动事件监听并在完成后释放。
+  if (typeof AbortSignal.any === "function") {
+    return { signal: AbortSignal.any(signals), dispose() {} };
+  }
+  const controller = new AbortController();
+  const listeners = [];
+  const onAbort = (event) => {
+    dispose();
+    controller.abort(event?.target?.reason);
+  };
+  const dispose = () => {
+    for (const [sig, fn] of listeners) {
+      sig.removeEventListener("abort", fn);
+    }
+    listeners.length = 0;
+  };
+  for (const sig of signals) {
+    if (sig.aborted) {
+      dispose();
+      controller.abort(sig.reason);
+      return { signal: controller.signal, dispose() {} };
+    }
+    sig.addEventListener("abort", onAbort, { once: true });
+    listeners.push([sig, onAbort]);
+  }
+  return { signal: controller.signal, dispose };
+}
+
 function parseHostAnswer(value, questionIds) {
   const badAnswer = () => {
     throw makeUserQuestionError(
@@ -62,14 +91,15 @@ function parseHostAnswer(value, questionIds) {
       typeof answer.id !== "string" ||
       !Array.isArray(answer.selected) ||
       !answer.selected.every((label) => typeof label === "string") ||
-      ("custom" in answer && typeof answer.custom !== "string")
+      // why: OpenAI strict-mode 等宿主可能将可选 custom 字段显式传为 null，此处视为未提供。
+      ("custom" in answer && answer.custom !== null && typeof answer.custom !== "string")
     ) {
       return badAnswer();
     }
     return {
       id: answer.id,
       selected: answer.selected,
-      ...("custom" in answer ? { custom: answer.custom } : {}),
+      ...(answer.custom !== undefined && answer.custom !== null ? { custom: answer.custom } : {}),
     };
   });
   const ids = new Set(answers.map((a) => a.id));
@@ -309,11 +339,16 @@ class DshCompanionServer {
           ...(request.callId === undefined ? {} : { callId: request.callId }),
           ...(request.reason === undefined ? {} : { reason: request.reason }),
         };
-        const signal =
+        const combined =
           request.signal === undefined
-            ? this.lifetime.signal
-            : AbortSignal.any([request.signal, this.lifetime.signal]);
-        const result = await this.transport.request("approval/request", params, signal);
+            ? { signal: this.lifetime.signal, dispose() {} }
+            : anySignal([request.signal, this.lifetime.signal]);
+        let result;
+        try {
+          result = await this.transport.request("approval/request", params, combined.signal);
+        } finally {
+          combined.dispose();
+        }
         if (
           result === null ||
           typeof result !== "object" ||
@@ -341,10 +376,11 @@ class DshCompanionServer {
           sessionId,
           questions: request.questions,
         };
-        const signal =
+        const combined =
           request.signal === undefined
-            ? this.lifetime.signal
-            : AbortSignal.any([request.signal, this.lifetime.signal]);
+            ? { signal: this.lifetime.signal, dispose() {} }
+            : anySignal([request.signal, this.lifetime.signal]);
+        const signal = combined.signal;
         signal.throwIfAborted();
         const onCancel = () => {
           this.transport.notify("user-question.cancelled", {
@@ -370,6 +406,7 @@ class DshCompanionServer {
           );
         } finally {
           signal.removeEventListener("abort", onCancel);
+          combined.dispose();
         }
       }),
     );

@@ -766,11 +766,24 @@ class McpServerTests(unittest.TestCase):
                 {"model": "deepseek-v4.1-flash-1214", "reasoning_effort": "high"},
                 {"model": "kimi-k3.2-flash", "reasoning_effort": "max"},
                 {"provider": "opencode-go", "model": "kimi-k3.2-flash"},
-                {"provider": "open-design"}, {"model": "unknown"}, {"reasoning_effort": None},
+                {"provider": "open-design"}, {"model": "unknown"},
+                {"provider": ""}, {"model": "   "}, {"reasoning_effort": ""},
             ):
                 resp = client.request("tools/call", {"name": name, "arguments": {"task": "X", **opts}})
                 self.assertEqual(resp["error"]["code"], -32602, resp)
-        self.assertFalse(self.state_file.exists())
+        # why: OpenAI strict-mode 会显式传 null 给所有可选字段，验证 provider/model/reasoning_effort 为 null 时按未传放行。
+        for opts in (
+            {"provider": None},
+            {"model": None},
+            {"reasoning_effort": None},
+            {"provider": None, "model": None, "reasoning_effort": None},
+        ):
+            rep, failed = client.call_tool("dsh_run", {"task": "INSPECT_INIT", "mode": "read-only", **opts})
+            self.assertFalse(failed, rep)
+            params = json.loads(_parse_header(rep)[1])["params"]
+            self.assertEqual(params["provider"], "opencode-go")
+            self.assertEqual(params["model"], "deepseek-v4.1-flash")
+        self.assertTrue(self.state_file.exists())
 
     def test_low_only_catalog_controls_schema_patch_and_dispatch(self) -> None:
         path = self.tmp_path / "custom.json"
@@ -4256,11 +4269,15 @@ class ResourceHygieneAndIoTests(unittest.TestCase):
         )
         old_log = make_file(log_dir / "20260101_000000_old.jsonl", 100, 10 * 86400)
         mid_log = make_file(log_dir / "20260102_000000_mid.jsonl", 1024, 3600)
-        new_log = make_file(log_dir / "20260103_000000_new.jsonl", 512, 100)
+        new_log = make_file(log_dir / "20260103_000000_new.jsonl", 512, 1500)
+        fresh_other_log = make_file(log_dir / "20260105_000000_other.jsonl", 256, 60)
         active_log = make_file(log_dir / "20260104_000000_active.jsonl", 2048, 20 * 86400)
         active_rep = make_file(log_dir / "20260104_000000_active.report.md", 128, 20 * 86400)
+        cached_log = make_file(log_dir / "20260104_000000_cached.jsonl", 512, 20 * 86400)
+        cached_rep = make_file(log_dir / "20260104_000000_cached.report.md", 64, 20 * 86400)
 
         old_sess = make_file(sessions_dir / "session-old.json", 64, 10 * 86400)
+        fresh_other_sess = make_file(sessions_dir / "session-other.json", 64, 60)
         active_sess = make_file(sessions_dir / "session-active.json", 64, 20 * 86400)
         orphan_tmp = make_file(sessions_dir / "session-x.abcd.tmp", 64, 120)
         fresh_tmp = make_file(sessions_dir / "session-y.efgh.tmp", 64, 10)
@@ -4271,15 +4288,24 @@ class ResourceHygieneAndIoTests(unittest.TestCase):
                 report_path=active_rep,
                 stderr_log_path=log_dir / "20260104_000000_active.stderr.log",
             )
+            cached_report = SimpleNamespace(
+                session_id="session-cached",
+                log_path=str(cached_log),
+            )
             with manager._lock:
                 manager._workers["tsk-act"] = active_worker  # type: ignore[assignment]
+                manager._results["tsk-cac"] = (time.monotonic() + 3600.0, cached_report)  # type: ignore[assignment]
 
-            # 1) Age limit + orphan .tmp
+            # 1) Age limit + orphan .tmp; protects active, _results cached files, and recent cross-process files
             stats = manager._gc_log_dir(now=now)
             self.assertFalse(old_log.exists())
             self.assertFalse(old_sess.exists())
             self.assertFalse(orphan_tmp.exists())
             self.assertTrue(fresh_tmp.exists())
+            self.assertTrue(fresh_other_log.exists())
+            self.assertTrue(fresh_other_sess.exists())
+            self.assertTrue(cached_log.exists())
+            self.assertTrue(cached_rep.exists())
             self.assertTrue(active_log.exists())
             self.assertTrue(active_rep.exists())
             self.assertTrue(active_sess.exists())
@@ -4288,24 +4314,29 @@ class ResourceHygieneAndIoTests(unittest.TestCase):
             self.assertEqual(stats["removed_sessions"], 1)
             self.assertEqual(stats["removed_tmp"], 1)
 
-            # 2) File count limit (keep active pair + newest = 3 files)
-            manager.log_max_files = 3
+            # 2) File count limit (keep protected active/cached/fresh + newest = 6 files)
+            manager.log_max_files = 6
             stats2 = manager._gc_log_dir(now=now)
             self.assertFalse(mid_log.exists())
             self.assertTrue(new_log.exists())
+            self.assertTrue(fresh_other_log.exists())
+            self.assertTrue(cached_log.exists())
             self.assertTrue(active_log.exists())
             self.assertEqual(stats2["removed_logs"], 1)
 
-            # 3) Size limit (active pair alone > 0.0005 MB, so new_log gets removed)
+            # 3) Size limit (protected files alone > 0.0005 MB, so eligible new_log gets removed)
             manager.log_max_files = 0
             manager.log_max_mb = 2200 / (1024 * 1024)
             stats3 = manager._gc_log_dir(now=now)
             self.assertFalse(new_log.exists())
+            self.assertTrue(fresh_other_log.exists())
+            self.assertTrue(cached_log.exists())
             self.assertTrue(active_log.exists())
             self.assertEqual(stats3["removed_logs"], 1)
         finally:
             with manager._lock:
                 manager._workers.clear()
+                manager._results.clear()
             manager.shutdown_all()
             rt.cleanup()
 
@@ -4563,6 +4594,278 @@ class McpSchemaAndValidationTests(unittest.TestCase):
             )
             self.assertFalse(is_err)
             self.assertEqual(mock_changes.call_args.kwargs["max_chars"], 12000)
+
+    def test_p0_p1_compatibility_fixes(self) -> None:
+        manager, handler, _ = self._make_handler()
+
+        # M1: Protocol version negotiation includes 2025-11-25 and falls back to latest supported
+        self.assertEqual(
+            handler.handle_initialize({"protocolVersion": "2025-11-25"})["protocolVersion"],
+            "2025-11-25",
+        )
+        self.assertEqual(
+            handler.handle_initialize({"protocolVersion": "2099-01-01"})["protocolVersion"],
+            mcp_server.DEFAULT_PROTOCOL_VERSION,
+        )
+        self.assertEqual(mcp_server.DEFAULT_PROTOCOL_VERSION, "2025-11-25")
+
+        # H1: explicit null for provider/model/reasoning_effort allowed (both fresh and resume)
+        _, clean = handler.validate_tool_call(
+            "dsh_spawn",
+            {"task": "hi", "provider": None, "model": None, "reasoning_effort": None},
+        )
+        self.assertIsNone(clean["provider"])
+        with self.assertRaises(mcp_server.McpParamError):
+            handler.validate_tool_call("dsh_spawn", {"task": "hi", "provider": ""})
+        with self.assertRaises(mcp_server.McpParamError):
+            handler.validate_tool_call("dsh_spawn", {"task": "hi", "model": "   "})
+
+        # H2: dsh_answer requires non-empty answers when cancelled!=true and strips custom: null
+        for bad in (
+            {"task_id": "tsk-1", "request_id": "req-1"},
+            {"task_id": "tsk-1", "request_id": "req-1", "answers": None},
+            {"task_id": "tsk-1", "request_id": "req-1", "answers": []},
+            {"task_id": "tsk-1", "request_id": "req-1", "cancelled": False, "answers": []},
+        ):
+            with self.assertRaises(mcp_server.McpParamError):
+                handler.validate_tool_call("dsh_answer", bad)
+        # cancelled=True allows omitted answers
+        handler.validate_tool_call("dsh_answer", {"task_id": "tsk-1", "request_id": "req-1", "cancelled": True})
+        _, cleaned_ans = handler.validate_tool_call(
+            "dsh_answer",
+            {
+                "task_id": "tsk-1",
+                "request_id": "req-1",
+                "answers": [{"id": "q1", "selected": ["A"], "custom": None}],
+            },
+        )
+        self.assertNotIn("custom", cleaned_ans["answers"][0])
+
+        # H2: call_tool defensively strips custom: null even if called directly
+        fake_worker = unittest.mock.MagicMock()
+        fake_report = unittest.mock.MagicMock()
+        fake_report.status = "completed"
+        fake_report.format_report.return_value = "ok"
+        with patch.object(manager, "get_worker", return_value=fake_worker), \
+             patch.object(manager, "get_task", return_value=fake_report):
+            _, is_err = handler.call_tool(
+                "dsh_answer",
+                {
+                    "task_id": "tsk-1",
+                    "request_id": "req-1",
+                    "wait": False,
+                    "answers": [{"id": "q1", "selected": ["A"], "custom": None}],
+                },
+            )
+            self.assertFalse(is_err)
+            sent_answers = fake_worker.respond_question.call_args.args[1]
+            self.assertNotIn("custom", sent_answers[0])
+
+        # M4: notifications/progress emits strictly increasing sequence even when steps do not change
+        emitted: list[tuple[str | int, int, str]] = []
+        with patch.object(manager, "start_task", return_value="tsk-p"), \
+             patch.object(manager, "wait_tasks") as mock_wait:
+            def _fake_wait(*_a: Any, on_progress: Any = None, **_kw: Any) -> list[Any]:
+                on_progress(1, "tick1")
+                on_progress(1, "tick2")
+                on_progress(0, "tick3")
+                return [fake_report]
+            mock_wait.side_effect = _fake_wait
+            handler.call_tool(
+                "dsh_run",
+                {"task": "x"},
+                progress_token="tok-seq",
+                emit_progress=lambda t, p, m: emitted.append((t, p, m)),
+            )
+        self.assertEqual([p for _, p, _ in emitted], [1, 2, 3])
+
+        # M6: read-only git env sets GIT_OPTIONAL_LOCKS=0
+        self.assertEqual(mcp_server._git_readonly_env().get("GIT_OPTIONAL_LOCKS"), "0")
+
+        # H5: Windows ctypes signatures configured when running on nt
+        if os.name == "nt":
+            k32 = mcp_server._get_win_kernel32()
+            self.assertIsNotNone(k32.OpenProcess.restype)
+            self.assertEqual(len(k32.OpenProcess.argtypes), 3)
+            self.assertTrue(mcp_server._is_pid_alive(os.getpid()))
+            self.assertFalse(mcp_server._is_pid_alive(0))
+
+        # H4: POSIX _kill_process_tree invokes os.killpg
+        fake_proc = unittest.mock.MagicMock()
+        fake_proc.poll.side_effect = [None, 0]
+        fake_proc.pid = 4242
+        with patch.object(mcp_server.os, "name", "posix"), \
+             patch.object(mcp_server.os, "getpgid", return_value=4242, create=True) as mock_getpgid, \
+             patch.object(mcp_server.os, "killpg", create=True) as mock_killpg, \
+             patch.object(mcp_server.signal, "SIGKILL", 9, create=True):
+            mcp_server._kill_process_tree(fake_proc)
+            mock_getpgid.assert_called_once_with(4242)
+            mock_killpg.assert_called_once_with(4242, 9)
+
+        # M7: child_tmp uses short "t" subdir; darwin >64 chars skips overriding TMPDIR
+        with tempfile.TemporaryDirectory() as td:
+            rt = mcp_server._RuntimeTempRoot(
+                base_dir=Path(td) / "very_long_base_dir_for_darwin_socket_limit_check_123456"
+            )
+            try:
+                self.assertEqual(rt.ensure_child_tmp().name, "t")
+                env_posix: dict[str, str] = {}
+                with patch.object(mcp_server.os, "name", "posix"), \
+                     patch.object(mcp_server.sys, "platform", "darwin"):
+                    mcp_server._apply_child_temp_env(env_posix, rt)
+                self.assertNotIn("TMPDIR", env_posix)
+            finally:
+                rt.cleanup()
+
+    def test_workspace_delta_empty_repo_initial_commit_and_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "empty_init_repo"
+            repo.mkdir()
+            subprocess.check_call(["git", "init"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.check_call(["git", "config", "user.email", "test@example.com"], cwd=repo)
+            subprocess.check_call(["git", "config", "user.name", "Test"], cwd=repo)
+            before = mcp_server._workspace_state(repo)
+            self.assertIsNotNone(before)
+            assert before is not None
+            self.assertIsNone(before.head)
+
+            f = repo / "中文文件.txt"
+            f.write_text("hello world\n", encoding="utf-8")
+            subprocess.check_call(["git", "add", "."], cwd=repo)
+            subprocess.check_call(["git", "commit", "-m", "initial"], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            after = mcp_server._workspace_state(repo)
+            self.assertIsNotNone(after)
+            assert after is not None
+            self.assertIsNotNone(after.head)
+
+            delta = mcp_server._workspace_delta(before, after)
+            self.assertEqual(len(delta), 1)
+            self.assertEqual(delta[0]["path"], "中文文件.txt")
+            self.assertEqual(delta[0]["action"], "added")
+            # Ensure UTF-8 JSON encoding never hits surrogate issues
+            json.dumps(delta, ensure_ascii=False).encode("utf-8")
+
+    def test_http_origin_chunked_delete_and_cancel_notification(self) -> None:
+        manager, handler, _ = self._make_handler()
+        server = mcp_server.McpHttpServer(
+            handler,
+            host="127.0.0.1",
+            port=0,
+            token="secret-tok",
+            sse_keepalive_sec=0.2,
+            sse_delay_sec=0.5,
+        )
+        t = threading.Thread(target=server._httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _req(
+                method: str,
+                path: str,
+                body: bytes | None = None,
+                headers: dict[str, str] | None = None,
+                timeout: float = 5.0,
+            ) -> tuple[int, dict[str, str], bytes]:
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=timeout)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+                finally:
+                    conn.close()
+
+            auth = {"Authorization": "Bearer secret-tok"}
+            # Origin validation (DNS rebinding guard)
+            st, _, _ = _req("POST", "/mcp", b"{}", {**auth, "Origin": "https://evil.example"})
+            self.assertEqual(st, 403)
+            st, _, _ = _req("GET", "/mcp", headers={**auth, "Origin": "https://evil.example"})
+            self.assertEqual(st, 403)
+            st, hdrs, _ = _req("GET", "/mcp", headers={**auth, "Origin": "http://127.0.0.1:3000"})
+            self.assertEqual(st, 405)
+            self.assertIn("DELETE", hdrs.get("allow", ""))
+
+            # DELETE /mcp
+            st, _, _ = _req("DELETE", "/mcp")
+            self.assertEqual(st, 401)
+            st, _, _ = _req("DELETE", "/mcp", headers={**auth, "Origin": "https://evil.example"})
+            self.assertEqual(st, 403)
+            st, _, _ = _req("DELETE", "/mcp", headers=auth)
+            self.assertEqual(st, 204)
+
+            # Chunked Transfer-Encoding POST /mcp
+            payload = json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping"}).encode("utf-8")
+            part1, part2 = payload[:12], payload[12:]
+            chunked_body = (
+                f"{len(part1):x}\r\n".encode("ascii") + part1 + b"\r\n"
+                + f"{len(part2):x}\r\n".encode("ascii") + part2 + b"\r\n"
+                + b"0\r\n\r\n"
+            )
+            st, _, data = _req(
+                "POST",
+                "/mcp",
+                chunked_body,
+                {**auth, "Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data.decode("utf-8"))["id"], 10)
+
+            # In-flight request registration & notifications/cancelled in HTTP mode
+            started = threading.Event()
+            cancelled_seen = threading.Event()
+
+            def _slow_wait(*_a: Any, interrupt: threading.Event | None = None, **_kw: Any) -> list[Any]:
+                started.set()
+                assert interrupt is not None
+                if interrupt.wait(timeout=5.0):
+                    cancelled_seen.set()
+                rep = unittest.mock.MagicMock()
+                rep.status = "cancelled"
+                rep.format_report.return_value = "cancelled"
+                return [rep]
+
+            with patch.object(manager, "start_task", return_value="tsk-http-c"), \
+                 patch.object(manager, "wait_tasks", side_effect=_slow_wait), \
+                 patch.object(manager, "cancel_task"):
+                holder: dict[str, Any] = {}
+
+                def _call_long() -> None:
+                    req = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": "req-http-cancel",
+                        "method": "tools/call",
+                        "params": {"name": "dsh_run", "arguments": {"task": "slow"}},
+                    }).encode("utf-8")
+                    holder["resp"] = _req("POST", "/mcp", req, {**auth, "Content-Type": "application/json"})
+
+                wt = threading.Thread(target=_call_long)
+                wt.start()
+                self.assertTrue(started.wait(timeout=3.0))
+
+                # Duplicate in-flight id returns -32600
+                dup = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": "req-http-cancel",
+                    "method": "tools/call",
+                    "params": {"name": "dsh_models", "arguments": {}},
+                }).encode("utf-8")
+                st, _, data = _req("POST", "/mcp", dup, {**auth, "Content-Type": "application/json"})
+                self.assertEqual(st, 200)
+                self.assertEqual(json.loads(data.decode("utf-8"))["error"]["code"], -32600)
+
+                # Cancel notification triggers interrupt
+                cancel_notif = json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": "req-http-cancel"},
+                }).encode("utf-8")
+                st, _, _ = _req("POST", "/mcp", cancel_notif, {**auth, "Content-Type": "application/json"})
+                self.assertEqual(st, 202)
+                self.assertTrue(cancelled_seen.wait(timeout=3.0))
+                wt.join(timeout=3.0)
+                self.assertFalse(wt.is_alive())
+        finally:
+            server.shutdown()
+            t.join(timeout=3.0)
+            server.close()
 
 
 if __name__ == "__main__":

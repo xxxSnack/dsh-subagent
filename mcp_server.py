@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import ctypes
+import ctypes.wintypes
 import difflib
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -45,6 +46,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
+from urllib.parse import urlparse
 
 if __package__:
     from .model_config import ModelCatalog
@@ -64,12 +66,20 @@ TASKS_ROOT_DIR = _THIS_DIR / "logs"
 DEFAULT_LOG_DIR = _THIS_DIR / "logs"
 
 
+def _git_readonly_env() -> dict[str, str]:
+    # why: 禁用只读 Git 查询的可选 index 刷新锁，避免与 IDE 或并发任务抢占 .git/index.lock。
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
 def _detect_git_root(path: Path) -> Path | None:
     """Detect the Git repository top-level for a given working directory."""
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--show-toplevel"],
             cwd=path,
+            env=_git_readonly_env(),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -208,6 +218,12 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             )
         except Exception:
             pass
+    else:
+        # why: POSIX 下子进程已启用 start_new_session=True，用 killpg 清理整棵进程树避免孤儿进程占锁/拖住管道。
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     if proc.poll() is None:
         try:
             proc.kill()
@@ -219,7 +235,31 @@ DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_EFFORT = CATALOG.resolve()
 
 _RUNTIME_TEMP_PREFIX = "dsh_sub_"
 _RUNTIME_TEMP_RE = re.compile(r"^dsh_sub_(\d+)_[0-9a-f]+$")
+_DARWIN_SHORT_TEMP_PREFIX = "ds_"
+_DARWIN_SHORT_TEMP_RE = re.compile(r"^ds_(\d+)_[0-9a-f]+$")
+_DARWIN_TMPDIR_MAX_LEN = 64
 _LEGACY_TEMP_MAX_AGE_SEC = 86400.0
+_WIN_KERNEL32: Any = None
+_WIN_KERNEL32_LOCK = threading.Lock()
+
+
+def _get_win_kernel32() -> Any:
+    """缓存已显式声明 ctypes.wintypes 签名的 kernel32 实例。"""
+    global _WIN_KERNEL32
+    if _WIN_KERNEL32 is not None:
+        return _WIN_KERNEL32
+    with _WIN_KERNEL32_LOCK:
+        if _WIN_KERNEL32 is None:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            # why: 64 位 Windows 上 ctypes 默认返回 32 位 c_int，显式声明 HANDLE/DWORD 签名防止句柄截断与泄漏。
+            k32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+            k32.OpenProcess.restype = ctypes.wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = ctypes.wintypes.BOOL
+            k32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+            k32.CloseHandle.restype = ctypes.wintypes.BOOL
+            _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -230,12 +270,12 @@ def _is_pid_alive(pid: int) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         ERROR_ACCESS_DENIED = 5
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _get_win_kernel32()
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return ctypes.get_last_error() == ERROR_ACCESS_DENIED
         try:
-            exit_code = ctypes.c_ulong(0)
+            exit_code = ctypes.wintypes.DWORD(0)
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                 return True
             return exit_code.value == STILL_ACTIVE
@@ -263,46 +303,59 @@ def _cleanup_orphan_temp_dirs(
     cur_now = time.time() if now is None else now
     self_pid = os.getpid()
     removed = {"runtime_dirs": 0, "legacy_items": 0}
-    try:
-        entries = list(root.iterdir())
-    except OSError:
-        return removed
+    roots = [root]
+    if base_dir is None and sys.platform == "darwin":
+        tmp_dir = Path("/tmp")
+        if tmp_dir.resolve() != root.resolve():
+            # why: macOS 下为规避 sun_path 104 字节上限建在 /tmp/ds_<pid>_* 的短目录，启动时需一并清扫。
+            roots.append(tmp_dir)
 
-    for entry in entries:
-        name = entry.name
-        m = _RUNTIME_TEMP_RE.fullmatch(name)
-        if m is not None and entry.is_dir():
-            pid = int(m.group(1))
-            if pid == self_pid or _is_pid_alive(pid):
+    for scan_root in roots:
+        try:
+            entries = list(scan_root.iterdir())
+        except OSError:
+            continue
+
+        for entry in entries:
+            name = entry.name
+            m = _RUNTIME_TEMP_RE.fullmatch(name)
+            if m is None and sys.platform == "darwin":
+                # why: 回收 macOS 下为规避 sun_path 104 字节上限创建的 /tmp/ds_<pid>_* 孤立短目录。
+                m = _DARWIN_SHORT_TEMP_RE.fullmatch(name)
+            if m is not None and entry.is_dir():
+                pid = int(m.group(1))
+                if pid == self_pid or _is_pid_alive(pid):
+                    continue
+                try:
+                    shutil.rmtree(entry, ignore_errors=False)
+                    removed["runtime_dirs"] += 1
+                except OSError:
+                    shutil.rmtree(entry, ignore_errors=True)
+                continue
+
+            if scan_root != root:
+                continue
+            is_legacy = (
+                (name.startswith("dsh_models_") and entry.is_dir())
+                or (name.startswith("dsh_companion_") and name.endswith(".yml") and entry.is_file())
+                or (name.startswith("dsh_add_dirs_") and name.endswith(".yml") and entry.is_file())
+            )
+            if not is_legacy:
                 continue
             try:
-                shutil.rmtree(entry, ignore_errors=False)
-                removed["runtime_dirs"] += 1
+                age = cur_now - entry.stat().st_mtime
             except OSError:
-                shutil.rmtree(entry, ignore_errors=True)
-            continue
-
-        is_legacy = (
-            (name.startswith("dsh_models_") and entry.is_dir())
-            or (name.startswith("dsh_companion_") and name.endswith(".yml") and entry.is_file())
-            or (name.startswith("dsh_add_dirs_") and name.endswith(".yml") and entry.is_file())
-        )
-        if not is_legacy:
-            continue
-        try:
-            age = cur_now - entry.stat().st_mtime
-        except OSError:
-            continue
-        if age <= legacy_max_age_sec:
-            continue
-        try:
-            if entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-            else:
-                entry.unlink(missing_ok=True)
-            removed["legacy_items"] += 1
-        except OSError:
-            pass
+                continue
+            if age <= legacy_max_age_sec:
+                continue
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed["legacy_items"] += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -315,6 +368,7 @@ class _RuntimeTempRoot:
         self._root: Path | None = None
         self._models_patch: Path | None = None
         self._child_tmp: Path | None = None
+        self._darwin_short_root: Path | None = None
         self._atexit_registered = False
 
     def _ensure_dir_locked(self) -> Path:
@@ -340,8 +394,29 @@ class _RuntimeTempRoot:
             root = self._ensure_dir_locked()
             child = self._child_tmp
             if child is None or not child.is_dir():
-                child = root / "child_tmp"
-                child.mkdir(parents=True, exist_ok=True)
+                # why: 使用单字符子目录名 "t" 缩短子进程 TEMP/TMP/TMPDIR 路径，降低 Windows MAX_PATH 与 POSIX socket 路径压力。
+                child = root / "t"
+                if (
+                    sys.platform == "darwin"
+                    and self._base_dir is None
+                    and len(str(child)) > _DARWIN_TMPDIR_MAX_LEN
+                ):
+                    # why: macOS 默认 /var/folders/.../T 已占 ~50 字节，叠加子目录易超 sun_path 104 字节上限报 ENAMETOOLONG。
+                    short_root = Path("/tmp") / f"{_DARWIN_SHORT_TEMP_PREFIX}{os.getpid()}_{secrets.token_hex(2)}"
+                    short_child = short_root / "t"
+                    try:
+                        short_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        try:
+                            os.chmod(short_root, 0o700)
+                        except OSError:
+                            pass
+                        short_child.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        self._darwin_short_root = short_root
+                        child = short_child
+                    except OSError:
+                        child.mkdir(parents=True, exist_ok=True)
+                else:
+                    child.mkdir(parents=True, exist_ok=True)
                 self._child_tmp = child
             return child
 
@@ -365,11 +440,15 @@ class _RuntimeTempRoot:
     def cleanup(self) -> None:
         with self._lock:
             root = self._root
+            darwin_short_root = self._darwin_short_root
             self._root = None
+            self._darwin_short_root = None
             self._models_patch = None
             self._child_tmp = None
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
+        if darwin_short_root is not None:
+            shutil.rmtree(darwin_short_root, ignore_errors=True)
 
 
 _RUNTIME_TEMP = _RuntimeTempRoot()
@@ -380,6 +459,9 @@ def _apply_child_temp_env(env: dict[str, str], runtime_temp: _RuntimeTempRoot) -
     env["TEMP"] = child_tmp
     env["TMP"] = child_tmp
     if os.name != "nt":
+        # why: 若 macOS 上最终 TMPDIR 仍超过 64 字节，跳过覆盖以免子进程 Unix Domain Socket 超出 104 字节上限。
+        if sys.platform == "darwin" and len(child_tmp) > _DARWIN_TMPDIR_MAX_LEN:
+            return
         env["TMPDIR"] = child_tmp
 
 
@@ -398,8 +480,9 @@ COMPANION_PLUGIN = _THIS_DIR / "dsh_companion.mjs"
 class CompanionUnsupportedError(RuntimeError):
     """Raised when the dsh backend does not advertise capabilities.multiSession=true."""
 
-SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
-DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+# why: 遵循 MCP 版本协商规范：加入 2025-11-25 并将不匹配时的回退版本设为最新支持版本。
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 VALID_TRANSPORTS = ("stdio", "http")
 
 
@@ -1986,6 +2069,7 @@ def _git_head_rev(root: Path) -> str | None:
         out = subprocess.check_output(
             ["git", "rev-parse", "--verify", "HEAD"],
             cwd=root,
+            env=_git_readonly_env(),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -2001,6 +2085,7 @@ def _git_show_blob(root: Path, rev: str, rel_path: str) -> tuple[bool, bytes | N
         data = subprocess.check_output(
             ["git", "show", f"{rev}:{rel_path}"],
             cwd=root,
+            env=_git_readonly_env(),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -2012,7 +2097,7 @@ def _git_show_blob(root: Path, rev: str, rel_path: str) -> tuple[bool, bytes | N
         try:
             subprocess.check_output(
                 ["git", "cat-file", "-e", f"{rev}:{rel_path}"],
-                cwd=root, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                cwd=root, env=_git_readonly_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
             )
             return True, b""
         except (OSError, subprocess.SubprocessError):
@@ -2021,10 +2106,12 @@ def _git_show_blob(root: Path, rev: str, rel_path: str) -> tuple[bool, bytes | N
 
 def _git_batch_blobs(root: Path, rev: str, paths: list[str]) -> dict[str, tuple[bool, bytes | None]]:
     """按路径返回 (是否存在, 内容)。仅批量读取大小已知且在预算内的 blob。"""
-    specs = [os.fsencode(f"{rev}:{path}") for path in paths]
+    # why: 与 UTF-8 解码的 Git 路径保持一致，避免 Linux LC_ALL=C 下 surrogateescape 编码不一致。
+    specs = [f"{rev}:{path}".encode("utf-8", errors="replace") for path in paths]
+    ro_env = _git_readonly_env()
     headers = subprocess.check_output(
         ["git", "cat-file", "--batch-check"],
-        input=b"\n".join(specs) + b"\n", cwd=root, stderr=subprocess.DEVNULL, timeout=5,
+        input=b"\n".join(specs) + b"\n", cwd=root, env=ro_env, stderr=subprocess.DEVNULL, timeout=5,
     ).split(b"\n")
     result: dict[str, tuple[bool, bytes | None]] = {}
     pending: list[tuple[str, bytes, int]] = []
@@ -2047,7 +2134,7 @@ def _git_batch_blobs(root: Path, rev: str, paths: list[str]) -> dict[str, tuple[
         raw = subprocess.check_output(
             ["git", "cat-file", "--batch"],
             input=b"".join(oid + b"\n" for _, oid, _ in pending),
-            cwd=root, stderr=subprocess.DEVNULL, timeout=5,
+            cwd=root, env=ro_env, stderr=subprocess.DEVNULL, timeout=5,
         )
         stream = io.BytesIO(raw)
         for path, oid, size in pending:
@@ -2126,6 +2213,7 @@ def _workspace_state(root: Path) -> WorkspaceState | None:
         raw_status = subprocess.check_output(
             ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
             cwd=resolved_root,
+            env=_git_readonly_env(),
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
@@ -2142,11 +2230,12 @@ def _workspace_state(root: Path) -> WorkspaceState | None:
         if not rec or len(rec) < 4:
             continue
         xy = rec[:2]
-        name = os.fsdecode(rec[3:])
+        # why: Linux LC_ALL=C 下 os.fsdecode 会把 UTF-8 中文路径解成 surrogate，导致 json.dumps().encode("utf-8") 崩溃。
+        name = rec[3:].decode("utf-8", errors="replace")
         # 重命名/复制在 -z 模式下紧跟一个原路径条目
         if xy[:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"):
             if i < len(entries):
-                old_name = os.fsdecode(entries[i])
+                old_name = entries[i].decode("utf-8", errors="replace")
                 i += 1
                 if old_name and old_name not in dirty:
                     entry_val, remaining = _read_regular_text_file(resolved_root, old_name, local_dirs, remaining)
@@ -2172,13 +2261,31 @@ def _workspace_delta(
             raw_diff = subprocess.check_output(
                 ["git", "diff", "--name-only", "-z", before.head, after.head],
                 cwd=after.root,
+                env=_git_readonly_env(),
                 stdin=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
             )
             for item in raw_diff.split(b"\0"):
                 if item:
-                    candidates.add(os.fsdecode(item))
+                    # why: 同 _workspace_state，显式 UTF-8 解码以防 LC_ALL=C 下出现 surrogate。
+                    candidates.add(item.decode("utf-8", errors="replace"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif before.head is None and after.head is not None:
+        # why: 空仓库（无 HEAD）在任务期间完成首次 commit 时，git diff 无法比较，需用 ls-tree 纳入首次提交的文件。
+        try:
+            raw_tree = subprocess.check_output(
+                ["git", "ls-tree", "-r", "--name-only", "-z", after.head],
+                cwd=after.root,
+                env=_git_readonly_env(),
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            for item in raw_tree.split(b"\0"):
+                if item:
+                    candidates.add(item.decode("utf-8", errors="replace"))
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -2544,8 +2651,12 @@ class DshCompanionHost:
             env[ANTI_RECURSION_ENV] = "1"
 
             creationflags = 0
+            popen_kwargs: dict[str, Any] = {}
             if os.name == "nt":
                 creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                # why: POSIX 下创建独立进程组，便于 _kill_process_tree 用 os.killpg 连同子孙进程一并回收。
+                popen_kwargs["start_new_session"] = True
 
             self._proc = subprocess.Popen(
                 cmd,
@@ -2555,6 +2666,7 @@ class DshCompanionHost:
                 stderr=subprocess.PIPE,
                 env=env,
                 creationflags=creationflags,
+                **popen_kwargs,
             )
         except Exception:
             try:
@@ -2966,8 +3078,12 @@ class DshSdkWorker:
             env[ANTI_RECURSION_ENV] = "1"
 
             creationflags = 0
+            popen_kwargs: dict[str, Any] = {}
             if os.name == "nt":
                 creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                # why: POSIX 下创建独立进程组，便于 _kill_process_tree 用 os.killpg 连同子孙进程一并回收。
+                popen_kwargs["start_new_session"] = True
 
             self._proc = subprocess.Popen(
                 cmd,
@@ -2977,6 +3093,7 @@ class DshSdkWorker:
                 stderr=subprocess.PIPE,
                 env=env,
                 creationflags=creationflags,
+                **popen_kwargs,
             )
         except Exception:
             if tmp_path is not None:
@@ -4238,7 +4355,12 @@ class DshSubagentManager:
             holder = self._find_active_write_holder_locked()
         return {"locked": holder is not None, "holder": holder}
 
-    def _gc_log_dir(self, *, now: float | None = None) -> dict[str, int]:
+    def _gc_log_dir(
+        self,
+        *,
+        now: float | None = None,
+        cross_proc_guard_sec: float | None = None,
+    ) -> dict[str, int]:
         """按保留策略（最大天数/总 MB/文件数）安全清理已完结日志与孤立 session 文件，跳过活跃 worker。"""
         stats = {"removed_logs": 0, "removed_sessions": 0, "removed_tmp": 0, "freed_bytes": 0}
         if not self.log_dir.is_dir():
@@ -4247,6 +4369,12 @@ class DshSubagentManager:
         max_age_sec = self.log_max_age_days * 86400.0 if self.log_max_age_days > 0 else 0.0
         max_bytes = int(self.log_max_mb * 1024 * 1024) if self.log_max_mb > 0 else 0
         max_files = self.log_max_files if self.log_max_files > 0 else 0
+        # why: 多实例共享默认 logs/ 时无法互相感知内存态；跳过近期修改的文件/绑定避免误删另一存活进程的活跃日志。
+        guard_sec = (
+            min(max(self.idle_ttl * 2.0, 120.0), 1800.0)
+            if cross_proc_guard_sec is None
+            else max(0.0, float(cross_proc_guard_sec))
+        )
 
         with self._lock:
             protected_files: set[Path] = set()
@@ -4262,6 +4390,15 @@ class DshSubagentManager:
                     protected_files.add(p.resolve())
             for _, report in self._results.values():
                 protected_sessions.add(report.session_id)
+                # why: 保留仍在 _results 缓存期内的已完成任务日志，避免单实例下 trace 报 FileNotFoundError。
+                raw_log_path = getattr(report, "log_path", "")
+                if raw_log_path:
+                    log_p = Path(raw_log_path)
+                    protected_files.add(log_p.resolve())
+                    if log_p.name.endswith(".jsonl"):
+                        stem = log_p.name[: -len(".jsonl")]
+                        protected_files.add((log_p.parent / f"{stem}.report.md").resolve())
+                        protected_files.add((log_p.parent / f"{stem}.stderr.log").resolve())
 
         # 1) 清理 log_dir 下的 .jsonl / .report.md / .stderr.log
         if max_age_sec > 0 or max_bytes > 0 or max_files > 0:
@@ -4277,7 +4414,8 @@ class DshSubagentManager:
                         st = entry.stat()
                     except OSError:
                         continue
-                    is_protected = entry.resolve() in protected_files
+                    is_recent = guard_sec > 0 and (cur_now - st.st_mtime) < guard_sec
+                    is_protected = (entry.resolve() in protected_files) or is_recent
                     entries.append((st.st_mtime, st.st_size, entry, is_protected))
             except OSError:
                 entries = []
@@ -4338,7 +4476,8 @@ class DshSubagentManager:
                         continue
                     if entry.name.endswith(".json"):
                         sid = entry.stem
-                        bindings.append((st.st_mtime, st.st_size, entry, sid in protected_sessions))
+                        is_recent = guard_sec > 0 and (cur_now - st.st_mtime) < guard_sec
+                        bindings.append((st.st_mtime, st.st_size, entry, (sid in protected_sessions) or is_recent))
             except OSError:
                 bindings = []
 
@@ -5474,7 +5613,8 @@ class McpProtocolHandler:
             self._require_non_empty_str(tool_name, args, "task")
             self._check_optional_enum(tool_name, args, "agent_mode", AGENT_MODES)
             for key in MODEL_PROPERTIES:
-                if key in args:
+                # why: OpenAI strict-mode 等客户端会对全部可选字段显式传 null；此处将 None 视作未传，空串/非法类型仍报 -32602。
+                if key in args and args[key] is not None:
                     self._require_non_empty_str(tool_name, args, key)
             self._check_optional_str(tool_name, args, "session_id")
             sid_val = args.get("session_id")
@@ -5531,10 +5671,14 @@ class McpProtocolHandler:
             self._require_non_empty_str(
                 tool_name, args, "request_id", "Check the pending request_id from needs_input output."
             )
+            self._check_optional_bool(tool_name, args, "cancelled")
+            is_cancelled = args.get("cancelled") is True
+            cleaned_args = dict(args)
             if "answers" in args and args["answers"] is not None:
                 answers = args["answers"]
                 if not isinstance(answers, list) or not all(isinstance(x, dict) for x in answers):
                     raise McpParamError("dsh_answer argument 'answers' must be an array of objects.")
+                sanitized_answers: list[dict[str, Any]] = []
                 for idx, item in enumerate(answers):
                     item_unknown = item.keys() - ANSWER_ITEM_FIELDS
                     if item_unknown:
@@ -5548,10 +5692,19 @@ class McpProtocolHandler:
                             f"dsh_answer answers[{idx}] requires 'selected' to be an array of strings."
                         )
                     self._check_optional_str(f"dsh_answer answers[{idx}]", item, "custom")
-            self._check_optional_bool(tool_name, args, "cancelled")
+                    # why: 兼容可选 custom: null 并剥离该键，避免旧版或严格校验后端将其视为 BAD_ANSWER。
+                    sanitized = {k: v for k, v in item.items() if not (k == "custom" and v is None)}
+                    sanitized_answers.append(sanitized)
+                if not is_cancelled and not sanitized_answers:
+                    # why: respond_question 会在发送前清空 pending_request；在参数层拦截空答案可防止提问回合不可恢复卡死。
+                    raise McpParamError("dsh_answer requires non-empty 'answers' when cancelled is not true.")
+                cleaned_args["answers"] = sanitized_answers
+            elif not is_cancelled:
+                # why: 同上，cancelled!=true 时必须在清空 pending_request 前拦截缺失或 null 的 answers。
+                raise McpParamError("dsh_answer requires non-empty 'answers' when cancelled is not true.")
             self._check_optional_bool(tool_name, args, "wait")
             self._check_optional_int(tool_name, args, "timeout_sec")
-            return tool_name, args
+            return tool_name, cleaned_args
 
         if tool_name == "dsh_manage":
             action = self._require_non_empty_str(
@@ -5689,8 +5842,14 @@ class McpProtocolHandler:
     ) -> tuple[str, bool]:
         on_progress: Callable[[int, str], None] | None = None
         if progress_token is not None and emit_progress is not None:
-            def _emit(step_count: int, message: str) -> None:
-                emit_progress(progress_token, step_count, message)
+            progress_seq = 0
+
+            def _emit(_step_count: int, message: str) -> None:
+                nonlocal progress_seq
+                # why: MCP 2025-03-26+ 要求同一 progressToken 的 progress 严格递增；传 step 总和会在长步骤停滞或部分任务结束时回退。
+                progress_seq += 1
+                emit_progress(progress_token, progress_seq, message)
+
             on_progress = _emit
 
         try:
@@ -5785,7 +5944,15 @@ class McpProtocolHandler:
                 task_id = str(args.get("task_id", ""))
                 request_id = str(args.get("request_id", ""))
                 cancelled = False if args.get("cancelled") is None else bool(args["cancelled"])
-                answers = args.get("answers")
+                raw_answers = args.get("answers")
+                answers = (
+                    [
+                        {k: v for k, v in item.items() if not (k == "custom" and v is None)}
+                        for item in raw_answers
+                    ]
+                    if isinstance(raw_answers, list)
+                    else raw_answers
+                )
                 wait_flag = True if args.get("wait") is None else bool(args["wait"])
                 timeout_sec = max(1, min(900, 900 if args.get("timeout_sec") is None else int(args["timeout_sec"])))
                 worker = self.manager.get_worker(task_id)
@@ -6093,6 +6260,49 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
         provided = auth[len(prefix):].strip()
         return hmac.compare_digest(provided, expected)
 
+    def _check_origin(self) -> bool:
+        # why: 按 MCP Streamable HTTP 规范拒绝非本地回环 Origin，防止浏览器 DNS rebinding 攻击。
+        origin = self.headers.get("Origin")
+        if origin is None or origin.strip() == "":
+            return True
+        parsed = urlparse(origin.strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+
+    def _read_chunked_body(self, max_bytes: int) -> bytes:
+        # why: 部分 HTTP 客户端/代理（如 Go/Node）发送大请求体时使用 Transfer-Encoding: chunked 且不带 Content-Length。
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            size_line = self.rfile.readline(65536)
+            if not size_line:
+                raise ValueError("Truncated chunked request body")
+            size_token = size_line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_token, 16)
+            except ValueError as exc:
+                raise ValueError("Invalid chunk size") from exc
+            if size < 0:
+                raise ValueError("Negative chunk size")
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            total += size
+            if total > max_bytes:
+                raise OverflowError("Request body too large")
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("Truncated chunk data")
+            crlf = self.rfile.read(2)
+            if crlf != b"\r\n":
+                raise ValueError("Malformed chunk terminator")
+            chunks.append(data)
+        return b"".join(chunks)
+
     def _path_only(self) -> str:
         return self.path.split("?", 1)[0]
 
@@ -6111,6 +6321,9 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/mcp":
+            if not self._check_origin():
+                self._send_json(403, {"error": "Forbidden: Origin must be a loopback origin."})
+                return
             if not self._check_auth():
                 self._send_json(
                     401,
@@ -6118,14 +6331,35 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
                     {"WWW-Authenticate": "Bearer"},
                 )
                 return
-            self._send_empty(405, {"Allow": "POST"})
+            self._send_empty(405, {"Allow": "POST, DELETE"})
             return
         self._send_json(404, {"error": f"Not found: {path}"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        # why: MCP Streamable HTTP 2025-03-26+ 客户端结束会话时可能发送 DELETE /mcp；无状态服务返回 204。
+        path = self._path_only()
+        if path != "/mcp":
+            self._send_json(404, {"error": f"Not found: {path}"})
+            return
+        if not self._check_origin():
+            self._send_json(403, {"error": "Forbidden: Origin must be a loopback origin."})
+            return
+        if not self._check_auth():
+            self._send_json(
+                401,
+                {"error": "Unauthorized: valid Authorization: Bearer <token> header required."},
+                {"WWW-Authenticate": "Bearer"},
+            )
+            return
+        self._send_empty(204)
 
     def do_POST(self) -> None:  # noqa: N802
         path = self._path_only()
         if path != "/mcp":
             self._send_json(404, {"error": f"Not found: {path}"})
+            return
+        if not self._check_origin():
+            self._send_json(403, {"error": "Forbidden: Origin must be a loopback origin."})
             return
         if not self._check_auth():
             self._send_json(
@@ -6135,22 +6369,40 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        content_len_raw = self.headers.get("Content-Length")
-        try:
-            content_len = int(content_len_raw) if content_len_raw is not None else 0
-        except ValueError:
-            self._send_json(
-                400,
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Content-Length"}},
-            )
-            return
-        if content_len < 0 or content_len > 16 * 1024 * 1024:
-            self._send_json(
-                413,
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}},
-            )
-            return
-        raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+        max_body_bytes = 16 * 1024 * 1024
+        transfer_encoding = self.headers.get("Transfer-Encoding", "").lower()
+        if "chunked" in transfer_encoding:
+            try:
+                raw_body = self._read_chunked_body(max_body_bytes)
+            except OverflowError:
+                self._send_json(
+                    413,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}},
+                )
+                return
+            except ValueError as exc:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": f"Invalid chunked body: {exc}"}},
+                )
+                return
+        else:
+            content_len_raw = self.headers.get("Content-Length")
+            try:
+                content_len = int(content_len_raw) if content_len_raw is not None else 0
+            except ValueError:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Content-Length"}},
+                )
+                return
+            if content_len < 0 or content_len > max_body_bytes:
+                self._send_json(
+                    413,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request body too large"}},
+                )
+                return
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
         try:
             frame = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -6213,7 +6465,14 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
         delay_sec = self.server.mcp_http.sse_delay_sec
 
         event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
-        interrupt = threading.Event()
+        # why: 对称注册在途请求，使 HTTP 模式下的 notifications/cancelled 能真正取消对应请求。
+        interrupt = handler.register_request(req_id)
+        if interrupt is None:
+            self._send_json(
+                200,
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Duplicate request id"}},
+            )
+            return
         received_at = time.monotonic()
         pool_name, pool = handler.select_pool(tool_name, args)
 
@@ -6245,8 +6504,14 @@ class _McpHttpRequestHandler(BaseHTTPRequestHandler):
                 event_q.put(("done", {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": str(exc)}}))
             except Exception as exc:
                 event_q.put(("done", {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}}))
+            finally:
+                handler.unregister_request(req_id)
 
-        pool.submit(_run_call)
+        try:
+            pool.submit(_run_call)
+        except Exception:
+            handler.unregister_request(req_id)
+            raise
 
         if not accept_sse:
             while True:
@@ -6520,7 +6785,16 @@ def main(argv: list[str] | None = None) -> int:
         log_max_files=args.log_max_files,
     )
 
+    shutdown_lock = threading.Lock()
+    shutdown_done = False
+
     def _shutdown_all() -> None:
+        nonlocal shutdown_done
+        # why: 幂等保护，确保信号/finally/atexit 多路径退出时仅执行一次清理。
+        with shutdown_lock:
+            if shutdown_done:
+                return
+            shutdown_done = True
         manager.shutdown_all()
         _RUNTIME_TEMP.cleanup()
 
@@ -6536,9 +6810,10 @@ def main(argv: list[str] | None = None) -> int:
     active_http: McpHttpServer | None = None
 
     def _on_signal(_signum: int, _frame: Any) -> None:
+        # why: 不在信号处理器内直接争锁执行 _shutdown_all()，避免主线程持锁时自死锁；统一交由 finally/atexit 收尾。
         if active_http is not None:
             threading.Thread(target=active_http.shutdown, daemon=True).start()
-        _shutdown_all()
+            return
         raise SystemExit(0)
 
     for sig_name in ("SIGINT", "SIGTERM"):
@@ -6549,25 +6824,28 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):
                 pass
 
-    if args.transport == "http":
-        active_http = McpHttpServer(
-            handler,
-            host=args.host,
-            port=args.port,
-            token=args.token,
-            endpoint_file=args.endpoint_file,
-            sse_keepalive_sec=args.sse_keepalive_sec,
-            sse_delay_sec=args.sse_delay_sec,
-        )
-        return active_http.serve_forever()
+    try:
+        if args.transport == "http":
+            active_http = McpHttpServer(
+                handler,
+                host=args.host,
+                port=args.port,
+                token=args.token,
+                endpoint_file=args.endpoint_file,
+                sse_keepalive_sec=args.sse_keepalive_sec,
+                sse_delay_sec=args.sse_delay_sec,
+            )
+            return active_http.serve_forever()
 
-    server = McpStdioServer(
-        manager,
-        poll_cooldown_sec=args.poll_cooldown,
-        progress_interval_sec=args.progress_interval,
-        handler=handler,
-    )
-    return server.serve_forever()
+        server = McpStdioServer(
+            manager,
+            poll_cooldown_sec=args.poll_cooldown,
+            progress_interval_sec=args.progress_interval,
+            handler=handler,
+        )
+        return server.serve_forever()
+    finally:
+        _shutdown_all()
 
 
 if __name__ == "__main__":
