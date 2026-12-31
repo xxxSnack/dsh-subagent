@@ -4420,5 +4420,150 @@ class ResourceHygieneAndIoTests(unittest.TestCase):
         self.assertEqual(ns.log_max_files, 42)
 
 
+class McpSchemaAndValidationTests(unittest.TestCase):
+    def _make_handler(self) -> tuple[mcp_server.DshSubagentManager, mcp_server.McpProtocolHandler, Path]:
+        tmp = tempfile.TemporaryDirectory(prefix="dsh_schema_test_")
+        self.addCleanup(tmp.cleanup)
+        td = Path(tmp.name)
+        manager = mcp_server.DshSubagentManager(
+            repo_root=td,
+            log_dir=td / "logs",
+            use_companion=False,
+            cleanup_orphans=False,
+        )
+        self.addCleanup(manager.shutdown_all)
+        handler = mcp_server.McpProtocolHandler(manager)
+        self.addCleanup(handler.shutdown)
+        return manager, handler, td
+
+    def test_all_tool_schemas_are_flat_strict_and_documented(self) -> None:
+        forbidden_keywords = {"anyOf", "oneOf", "allOf", "not", "const", "if", "then", "else"}
+
+        def walk_no_forbidden(node: object, path: str) -> None:
+            if isinstance(node, dict):
+                bad = forbidden_keywords.intersection(node.keys())
+                self.assertFalse(bad, f"{path} contains non-flat schema keywords: {sorted(bad)}")
+                for k, v in node.items():
+                    walk_no_forbidden(v, f"{path}.{k}")
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    walk_no_forbidden(item, f"{path}[{idx}]")
+
+        for tool in mcp_server.TOOL_DEFINITIONS:
+            name = tool["name"]
+            schema = tool["inputSchema"]
+            walk_no_forbidden(schema, name)
+            self.assertEqual(schema.get("type"), "object", name)
+            self.assertIs(schema.get("additionalProperties"), False, f"{name} missing additionalProperties=False")
+            for prop_name, prop_schema in schema.get("properties", {}).items():
+                self.assertTrue(
+                    isinstance(prop_schema.get("description"), str) and prop_schema["description"].strip(),
+                    f"{name}.properties.{prop_name} missing description",
+                )
+                if prop_schema.get("type") == "array" and isinstance(prop_schema.get("items"), dict):
+                    items = prop_schema["items"]
+                    if items.get("type") == "object":
+                        self.assertIs(
+                            items.get("additionalProperties"),
+                            False,
+                            f"{name}.properties.{prop_name}.items missing additionalProperties=False",
+                        )
+                        for sub_name, sub_schema in items.get("properties", {}).items():
+                            self.assertTrue(
+                                isinstance(sub_schema.get("description"), str) and sub_schema["description"].strip(),
+                                f"{name}.properties.{prop_name}.items.properties.{sub_name} missing description",
+                            )
+
+    def test_unknown_arguments_rejected_before_required_checks_across_tools(self) -> None:
+        _, handler, _ = self._make_handler()
+        cases = (
+            ("dsh_spawn", {"prompt": "do work", "role": "implement"}, "prompt", "task"),
+            ("dsh_run", {"instruction": "do work"}, "instruction", "task"),
+            ("dsh_wait", {"task_ids": ["tsk-1"], "all": True}, "all", "wait_all"),
+            ("dsh_approve", {"task_id": "tsk-1", "request_id": "req-1", "decision": "allow", "extra": 1}, "extra", "wait"),
+            ("dsh_answer", {"task_id": "tsk-1", "request_id": "req-1", "answer": "yes"}, "answer", "answers"),
+            ("dsh_manage", {"action": "list", "mode": "tail"}, "mode", "trace_mode"),
+            ("dsh_changes", {"task_id": "tsk-1", "file": "a.py"}, "file", "path"),
+        )
+        for tool_name, args, bad_key, expected_allowed in cases:
+            with self.subTest(tool=tool_name, bad_key=bad_key):
+                with self.assertRaises(mcp_server.McpParamError) as ctx:
+                    handler.validate_tool_call(tool_name, args)
+                msg = str(ctx.exception)
+                self.assertIn(bad_key, msg)
+                self.assertIn(expected_allowed, msg)
+
+    def test_answer_items_and_blank_session_id_validation(self) -> None:
+        _, handler, _ = self._make_handler()
+        with self.assertRaises(mcp_server.McpParamError) as ctx:
+            handler.validate_tool_call(
+                "dsh_answer",
+                {"task_id": "tsk-1", "request_id": "req-1", "answers": [{"question_id": "q1", "selected": ["A"]}]},
+            )
+        self.assertIn("question_id", str(ctx.exception))
+
+        with self.assertRaises(mcp_server.McpParamError):
+            handler.validate_tool_call(
+                "dsh_answer",
+                {"task_id": "tsk-1", "request_id": "req-1", "answers": [{"id": "q1", "selected": "A"}]},
+            )
+
+        with self.assertRaises(mcp_server.McpParamError):
+            handler.validate_tool_call("dsh_spawn", {"task": "hello", "session_id": "   "})
+
+    def test_optional_null_int_and_bool_fall_back_to_defaults_in_call_tool(self) -> None:
+        manager, handler, _ = self._make_handler()
+        fake_worker = unittest.mock.MagicMock()
+        fake_report = unittest.mock.MagicMock()
+        fake_report.status = "completed"
+        fake_report.task_id = "tsk-null"
+        fake_report.session_id = "sess-null"
+        fake_report.format_report.return_value = "ok"
+
+        with patch.object(manager, "get_worker", return_value=fake_worker), \
+             patch.object(manager, "wait_tasks", return_value=[fake_report]) as mock_wait, \
+             patch.object(manager, "get_task", return_value=fake_report), \
+             patch.object(manager, "get_trace", return_value="{}") as mock_trace, \
+             patch.object(manager, "get_changes", return_value="summary") as mock_changes:
+            _, is_err = handler.call_tool(
+                "dsh_approve",
+                {"task_id": "tsk-null", "request_id": "req-1", "decision": "allow", "wait": None, "timeout_sec": None},
+            )
+            self.assertFalse(is_err)
+            mock_wait.assert_called_once()
+            self.assertEqual(mock_wait.call_args.kwargs["timeout_sec"], 900)
+
+            mock_wait.reset_mock()
+            _, is_err = handler.call_tool(
+                "dsh_answer",
+                {
+                    "task_id": "tsk-null",
+                    "request_id": "req-2",
+                    "cancelled": None,
+                    "wait": None,
+                    "timeout_sec": None,
+                    "answers": [{"id": "q1", "selected": ["A"]}],
+                },
+            )
+            self.assertFalse(is_err)
+            mock_wait.assert_called_once()
+            self.assertEqual(mock_wait.call_args.kwargs["timeout_sec"], 900)
+
+            _, is_err = handler.call_tool(
+                "dsh_manage",
+                {"action": "trace", "task_id": "tsk-null", "limit": None, "max_chars": None},
+            )
+            self.assertFalse(is_err)
+            self.assertEqual(mock_trace.call_args.kwargs["limit"], mcp_server.DEFAULT_TRACE_LIMIT)
+            self.assertEqual(mock_trace.call_args.kwargs["max_chars"], mcp_server.DEFAULT_TRACE_MAX_CHARS)
+
+            _, is_err = handler.call_tool(
+                "dsh_changes",
+                {"task_id": "tsk-null", "max_chars": None},
+            )
+            self.assertFalse(is_err)
+            self.assertEqual(mock_changes.call_args.kwargs["max_chars"], 12000)
+
+
 if __name__ == "__main__":
     unittest.main()

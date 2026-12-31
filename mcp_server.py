@@ -488,27 +488,9 @@ MODEL_PROPERTIES = {
     "reasoning_effort": {"type": "string", "enum": CATALOG.efforts,
                          "description": "只允许所选模型配置的等级。省略时新会话用模型默认，续跑继承。" + CATALOG.guide},
 }
-# Restrict explicit pairs in JSON Schema too. Resolve omitted values and session
-# bindings authoritatively in start_task, even for clients that ignore schema.
-def _model_rules():
-    rules = []
-    for (provider, model), item in CATALOG.models.items():
-        constraints = {"provider": {"const": provider}, "model": {"const": model},
-                       "reasoning_effort": {"enum": item["reasoning_efforts"]}}
-        # A resumed session can omit either field. A new session may only
-        # omit a field if the remaining ID is unique or both use the default.
-        alternatives = [{"required": ["session_id"]}, {"required": ["provider", "model"]}]
-        if sum(m == model for _, m in CATALOG.models) == 1:
-            alternatives.append({"required": ["model"]})
-        if sum(p == provider for p, _ in CATALOG.models) == 1:
-            alternatives.append({"required": ["provider"]})
-        if (provider, model) == CATALOG.default:
-            alternatives.append({"not": {"anyOf": [{"required": ["provider"]}, {"required": ["model"]}]}})
-        rules.append({"properties": constraints, "anyOf": alternatives})
-    return rules
-
-
-MODEL_RULES = _model_rules()
+# Keep inputSchema flat (no top-level anyOf/not/const) for OpenAI/Codex/Gemini
+# tool-schema compatibility; validate_tool_call and start_task enforce provider/
+# model/reasoning_effort pairs authoritatively via CATALOG.resolve().
 VALID_ROLES = ("recon", "implement", "verify")
 READ_ONLY_ROLES = frozenset({"recon", "verify"})
 ROLE_DEFAULT_MODE: dict[str, str] = {
@@ -5037,7 +5019,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "anyOf": MODEL_RULES,
             "additionalProperties": False,
             "properties": {
                 "task": {
@@ -5094,7 +5075,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "anyOf": MODEL_RULES,
             "additionalProperties": False,
             "properties": {
                 "task": {
@@ -5113,10 +5093,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": list(VALID_ROLES),
                     "description": "可选角色预设（均默认 danger-full-access）：recon(调研汇报)、implement(编码实现)、verify(测试验收)。",
                 },
-                "cwd": {"type": "string"},
-                "add_dirs": {"type": "array", "items": {"type": "string"}},
-                "session_id": {"type": "string"},
-                "label": {"type": "string"},
+                "cwd": {"type": "string", "description": "可选工作目录（相对仓库根或绝对路径）。"},
+                "add_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "仅 workspace-write 生效的额外可写目录。",
+                },
+                "session_id": {"type": "string", "description": "复用或恢复会话。每轮生成新 task_id，旧 ID 仅查询历史结果。"},
+                "label": {"type": "string", "description": "可选任务简短标签，便于辨识。"},
             },
             "required": ["task"],
         },
@@ -5132,6 +5116,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "task_ids": {
                     "type": "array",
@@ -5148,7 +5133,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "integer", "default": 900, "minimum": MIN_WAIT_SEC, "maximum": 900,
                     "description": "等待上限为 180–900 秒（默认 900）。【警告】仅适用于 ≤ 2 分钟极短任务或 HTTP/SSE 模式；stdio 客户端通常约 3 分钟硬超时，长任务禁止调用或重试本工具，请改用宿主定时器 + dsh_manage(action='status')。",
                 },
-                "max_final_chars": {"type": "integer", "default": 0, "minimum": 0},
+                "max_final_chars": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "description": "限制最终返回正文字符数；0 表示不截断，完整正文同时落盘为 .report.md。",
+                },
             },
             "required": ["task_ids"],
         },
@@ -5158,12 +5148,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "响应 status=needs_approval 的 dsh 权限审批挂起请求，放行或拒绝后可立即原地继续执行。",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "task_id": {"type": "string"},
-                "request_id": {"type": "string"},
-                "decision": {"type": "string", "enum": ["allow", "reject", "cancel"]},
-                "wait": {"type": "boolean", "default": True},
-                "timeout_sec": {"type": "integer", "default": 900, "minimum": 1, "maximum": 900},
+                "task_id": {"type": "string", "description": "处于 needs_approval 状态的任务 task_id。"},
+                "request_id": {"type": "string", "description": "needs_approval 输出中返回的审批请求 request_id。"},
+                "decision": {
+                    "type": "string",
+                    "enum": ["allow", "reject", "cancel"],
+                    "description": "审批决定：allow 放行、reject 拒绝本次操作、cancel 取消任务。",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "true 审批后继续阻塞等待任务结果，false 立即返回当前状态。",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 900,
+                    "minimum": 1,
+                    "maximum": 900,
+                    "description": "wait=true 时的等待上限秒数（1..900，默认 900）。",
+                },
             },
             "required": ["task_id", "request_id", "decision"],
         },
@@ -5173,24 +5178,45 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "响应 status=needs_input 的 dsh 提问挂起请求（answers 每项含 id 与 selected 列表，可选 custom）。",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "task_id": {"type": "string"},
-                "request_id": {"type": "string"},
+                "task_id": {"type": "string", "description": "处于 needs_input 状态的任务 task_id。"},
+                "request_id": {"type": "string", "description": "needs_input 输出中返回的提问请求 request_id。"},
                 "answers": {
                     "type": "array",
+                    "description": "针对提问列表的回答数组（cancelled=false 时传入）。",
                     "items": {
                         "type": "object",
+                        "additionalProperties": False,
                         "properties": {
-                            "id": {"type": "string"},
-                            "selected": {"type": "array", "items": {"type": "string"}},
-                            "custom": {"type": "string"},
+                            "id": {"type": "string", "description": "对应问题的 id。"},
+                            "selected": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "所选选项值列表。",
+                            },
+                            "custom": {"type": "string", "description": "可选自定义补充说明。"},
                         },
                         "required": ["id", "selected"],
                     },
                 },
-                "cancelled": {"type": "boolean", "default": False},
-                "wait": {"type": "boolean", "default": True},
-                "timeout_sec": {"type": "integer", "default": 900, "minimum": 1, "maximum": 900},
+                "cancelled": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "true 表示取消本次提问交互，false 表示提交 answers。",
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "true 提交回答后继续阻塞等待任务结果，false 立即返回当前状态。",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 900,
+                    "minimum": 1,
+                    "maximum": 900,
+                    "description": "wait=true 时的等待上限秒数（1..900，默认 900）。",
+                },
             },
             "required": ["task_id", "request_id"],
         },
@@ -5204,10 +5230,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": list(MANAGE_ACTIONS),
+                    "description": "操作类型：list(列举任务)、status(查询单任务)、cancel(取消单任务)、cancel_all(取消全部)、metrics(队列与写锁指标)、trace(读取事件轨迹)、compact(压缩空闲会话上下文)。",
                 },
                 "task_id": {
                     "type": "string",
@@ -5244,6 +5272,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "task_id": {"type": "string", "description": "目标任务的 task_id（活动或已归档均可）。"},
                 "detail": {
@@ -5272,10 +5301,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
-DISPATCH_FIELDS = {
+TOOL_FIELDS = {
     tool["name"]: set(tool["inputSchema"]["properties"])
-    for tool in TOOL_DEFINITIONS if tool["name"] in {"dsh_run", "dsh_spawn"}
+    for tool in TOOL_DEFINITIONS
 }
+DISPATCH_FIELDS = {
+    name: fields for name, fields in TOOL_FIELDS.items() if name in {"dsh_run", "dsh_spawn"}
+}
+ANSWER_ITEM_FIELDS = {"id", "selected", "custom"}
 
 
 class McpProtocolHandler:
@@ -5422,21 +5455,32 @@ class McpProtocolHandler:
         else:
             raise McpParamError("tools/call 'arguments' must be a JSON object.")
 
+        if tool_name not in TOOL_FIELDS:
+            raise McpParamError(f"Unknown tool: {tool_name}. Call tools/list to inspect available tools.")
+
         if tool_name == "dsh_models":
             if args:
                 raise McpParamError("dsh_models 不接受参数")
             return tool_name, args
 
+        allowed_fields = TOOL_FIELDS[tool_name]
+        unknown = args.keys() - allowed_fields
+        if unknown:
+            raise McpParamError(
+                f"{tool_name} 未知参数 {sorted(unknown)}，允许参数: {sorted(allowed_fields)}。"
+            )
+
         if tool_name in {"dsh_run", "dsh_spawn"}:
             self._require_non_empty_str(tool_name, args, "task")
-            unknown = args.keys() - DISPATCH_FIELDS[tool_name]
-            if unknown:
-                raise McpParamError(f"{tool_name} 未知参数 {sorted(unknown)}，请使用 provider、model、reasoning_effort 等工具定义的参数。")
             self._check_optional_enum(tool_name, args, "agent_mode", AGENT_MODES)
             for key in MODEL_PROPERTIES:
                 if key in args:
                     self._require_non_empty_str(tool_name, args, key)
-            if not args.get("session_id"):
+            self._check_optional_str(tool_name, args, "session_id")
+            sid_val = args.get("session_id")
+            if isinstance(sid_val, str) and sid_val != "" and not sid_val.strip():
+                raise McpParamError(f"{tool_name} argument 'session_id' must be a non-empty string.")
+            if not (isinstance(sid_val, str) and sid_val.strip()):
                 try:
                     CATALOG.resolve(args.get("provider"), args.get("model"), args.get("reasoning_effort"))
                 except ValueError as exc:
@@ -5445,7 +5489,6 @@ class McpProtocolHandler:
             self._check_optional_enum(tool_name, args, "role", VALID_ROLES)
             self._check_optional_str(tool_name, args, "cwd")
             self._check_optional_str_list(tool_name, args, "add_dirs")
-            self._check_optional_str(tool_name, args, "session_id")
             self._check_optional_str(tool_name, args, "label")
             if tool_name == "dsh_run":
                 self._check_optional_int(tool_name, args, "timeout_sec")
@@ -5492,6 +5535,19 @@ class McpProtocolHandler:
                 answers = args["answers"]
                 if not isinstance(answers, list) or not all(isinstance(x, dict) for x in answers):
                     raise McpParamError("dsh_answer argument 'answers' must be an array of objects.")
+                for idx, item in enumerate(answers):
+                    item_unknown = item.keys() - ANSWER_ITEM_FIELDS
+                    if item_unknown:
+                        raise McpParamError(
+                            f"dsh_answer answers[{idx}] 未知参数 {sorted(item_unknown)}，允许参数: {sorted(ANSWER_ITEM_FIELDS)}。"
+                        )
+                    self._require_non_empty_str(f"dsh_answer answers[{idx}]", item, "id")
+                    sel = item.get("selected")
+                    if not isinstance(sel, list) or not all(isinstance(s, str) for s in sel):
+                        raise McpParamError(
+                            f"dsh_answer answers[{idx}] requires 'selected' to be an array of strings."
+                        )
+                    self._check_optional_str(f"dsh_answer answers[{idx}]", item, "custom")
             self._check_optional_bool(tool_name, args, "cancelled")
             self._check_optional_bool(tool_name, args, "wait")
             self._check_optional_int(tool_name, args, "timeout_sec")
@@ -5643,8 +5699,8 @@ class McpProtocolHandler:
             if name == "dsh_models":
                 return json.dumps(CATALOG.describe(), ensure_ascii=False), False
             if name == "dsh_run":
-                timeout_sec = max(10, min(900, int(args.get("timeout_sec", 900))))
-                max_chars = max(0, int(args.get("max_final_chars", 0)))
+                timeout_sec = max(10, min(900, 900 if args.get("timeout_sec") is None else int(args["timeout_sec"])))
+                max_chars = max(0, 0 if args.get("max_final_chars") is None else int(args["max_final_chars"]))
                 tid = self.manager.start_task(
                     cancelled=interrupt,
                     task=str(args.get("task", "")),
@@ -5688,9 +5744,11 @@ class McpProtocolHandler:
 
             if name == "dsh_wait":
                 task_ids = [str(tid) for tid in (args.get("task_ids") or [])]
-                wait_all = bool(args.get("wait_all", False))
-                timeout_sec = max(MIN_WAIT_SEC, min(900, int(args.get("timeout_sec", 900))))
-                max_chars = max(0, int(args.get("max_final_chars", 0)))
+                wait_all = False if args.get("wait_all") is None else bool(args["wait_all"])
+                timeout_sec = max(
+                    MIN_WAIT_SEC, min(900, 900 if args.get("timeout_sec") is None else int(args["timeout_sec"]))
+                )
+                max_chars = max(0, 0 if args.get("max_final_chars") is None else int(args["max_final_chars"]))
                 workers = self.manager.wait_tasks(
                     task_ids,
                     wait_all=wait_all,
@@ -5708,8 +5766,8 @@ class McpProtocolHandler:
                 task_id = str(args.get("task_id", ""))
                 request_id = str(args.get("request_id", ""))
                 decision = str(args.get("decision", ""))
-                wait_flag = bool(args.get("wait", True))
-                timeout_sec = max(1, min(900, int(args.get("timeout_sec", 900))))
+                wait_flag = True if args.get("wait") is None else bool(args["wait"])
+                timeout_sec = max(1, min(900, 900 if args.get("timeout_sec") is None else int(args["timeout_sec"])))
                 worker = self.manager.get_worker(task_id)
                 worker.respond_approval(request_id, decision)
                 if wait_flag:
@@ -5726,10 +5784,10 @@ class McpProtocolHandler:
             if name == "dsh_answer":
                 task_id = str(args.get("task_id", ""))
                 request_id = str(args.get("request_id", ""))
-                cancelled = bool(args.get("cancelled", False))
+                cancelled = False if args.get("cancelled") is None else bool(args["cancelled"])
                 answers = args.get("answers")
-                wait_flag = bool(args.get("wait", True))
-                timeout_sec = max(1, min(900, int(args.get("timeout_sec", 900))))
+                wait_flag = True if args.get("wait") is None else bool(args["wait"])
+                timeout_sec = max(1, min(900, 900 if args.get("timeout_sec") is None else int(args["timeout_sec"])))
                 worker = self.manager.get_worker(task_id)
                 worker.respond_question(request_id, answers, cancelled)
                 if wait_flag:
@@ -5769,8 +5827,8 @@ class McpProtocolHandler:
                 if action == "trace":
                     tid = str(args.get("task_id", ""))
                     trace_mode = str(args.get("trace_mode") or "tail")
-                    limit = int(args.get("limit", DEFAULT_TRACE_LIMIT))
-                    max_chars = int(args.get("max_chars", DEFAULT_TRACE_MAX_CHARS))
+                    limit = DEFAULT_TRACE_LIMIT if args.get("limit") is None else int(args["limit"])
+                    max_chars = DEFAULT_TRACE_MAX_CHARS if args.get("max_chars") is None else int(args["max_chars"])
                     return (
                         self.manager.get_trace(
                             tid,
@@ -5791,7 +5849,7 @@ class McpProtocolHandler:
                 detail = str(args.get("detail") or "summary")
                 path_filter = args.get("path")
                 symbol = args.get("symbol")
-                max_chars = max(0, int(args.get("max_chars", 12000)))
+                max_chars = max(0, 12000 if args.get("max_chars") is None else int(args["max_chars"]))
                 text = self.manager.get_changes(
                     tid,
                     detail=detail,
