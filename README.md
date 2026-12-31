@@ -40,7 +40,7 @@ dsh-subagent (mcp_server.py · 纯 Python 标准库)
   - **三池隔离 + 事件驱动等待**：拆分 `control` / `dispatch` / `wait` 线程池，等待层基于 `Condition` 事件驱动唤醒（零轮询空转）；
   - **批量缓冲日志 & Windows `dsh.cmd` 自动去壳**：`.jsonl` 采用 64KB 缓冲与节流刷盘；Windows 下自动解析标准 Electron 包装脚本直启目标可执行文件，省去中间 `cmd.exe` 层。
 - **旁路代码审查与排错维护**：
-  - `dsh_changes`：零模型开销，按 `task_id` 返回改动文件、增删行数、Python / GDScript 符号摘要，或按 `path` / `symbol` 精准拉取局部 diff；
+  - `dsh_changes`：零模型开销，按 `task_id` 返回改动文件、增删行数、多语言符号摘要（Python/GDScript、Rust、JS/TS、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell）与语言感知的公开 API / 持久化标记，或按 `path` / `symbol` 精准拉取局部 diff；
   - `dsh_manage(action="trace")`：渐进式有界读取 `.jsonl` 高信号轨迹（`tail` / `outline`，不受运行期轮询冷却限制）；
   - `dsh_manage(action="compact")`：通过原生 `session/query` 向空闲存活会话执行 `/compact`。
 - **严格单写互斥 + 只读并发**：同一时刻最多允许 **1 个修改任务**占用工作区写锁；期间可自由并发任意数量的 `mode="read-only"` 或 `role="recon"` / `role="verify"` 任务。

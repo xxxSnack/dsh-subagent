@@ -7,7 +7,7 @@
 - `dsh_spawn` / `dsh_wait`：异步并发扇出多个只读 worker（或 1 写 + N 只读）并阻塞等待结果；
 - `dsh_approve` / `dsh_answer`：原地放行权限审批（`approval/request`）或回答提问（`user-question/ask`）并继续运行；
 - `dsh_manage`：查询、取消运行中的 worker 或查看队列与写锁指标（运行期查询启用冷却防轮询）；
-- `dsh_changes`：旁路提取单个任务改动的文件、GDScript/Python 符号摘要与按符号过滤的局部 diff。
+- `dsh_changes`：旁路提取单个任务改动的文件、多语言符号摘要（Python/GDScript/Rust/JS/TS/Go/Java/Kotlin/C#/Swift/Scala/C/C++/Ruby/PHP/Lua/Shell）与按符号过滤的局部 diff。
 
 核心保障：
 - 严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间仅允许并发派发 `read-only` 任务；
@@ -692,70 +692,432 @@ _PY_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("func", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")),
 )
 
-_PERSISTENCE_HINTS = ("to_data", "from_data", "game_state", "save", "schema")
+# --- Rust ---
+_RS_VIS = r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+_RS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "impl",
+        re.compile(
+            r"^\s*(?:unsafe\s+)?impl\b(?:<[^>]*>)?\s+"
+            r"(?:(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)"
+        ),
+    ),
+    (
+        "func",
+        re.compile(
+            r"^\s*" + _RS_VIS
+            + r"(?:(?:const|async|unsafe|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+([A-Za-z_]\w*)"
+        ),
+    ),
+    ("struct", re.compile(r"^\s*" + _RS_VIS + r"struct\s+([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _RS_VIS + r"enum\s+([A-Za-z_]\w*)")),
+    ("union", re.compile(r"^\s*" + _RS_VIS + r"union\s+([A-Za-z_]\w*)")),
+    ("trait", re.compile(r"^\s*" + _RS_VIS + r"(?:unsafe\s+)?trait\s+([A-Za-z_]\w*)")),
+    ("type", re.compile(r"^\s*" + _RS_VIS + r"type\s+([A-Za-z_]\w*)")),
+    ("const", re.compile(r"^\s*" + _RS_VIS + r"const\s+([A-Za-z_]\w*)")),
+    ("static", re.compile(r"^\s*" + _RS_VIS + r"static\s+(?:mut\s+)?([A-Za-z_]\w*)")),
+    ("mod", re.compile(r"^\s*" + _RS_VIS + r"mod\s+([A-Za-z_]\w*)")),
+    ("macro", re.compile(r"^\s*macro_rules!\s*([A-Za-z_]\w*)")),
+)
+
+# --- JavaScript / TypeScript ---
+_JS_DECL_PREFIX = r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?"
+_JS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "func",
+        re.compile(
+            _JS_DECL_PREFIX + r"(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)"
+        ),
+    ),
+    ("class", re.compile(_JS_DECL_PREFIX + r"(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
+    ("interface", re.compile(_JS_DECL_PREFIX + r"interface\s+([A-Za-z_$][\w$]*)")),
+    (
+        "type",
+        re.compile(_JS_DECL_PREFIX + r"type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*="),
+    ),
+    ("enum", re.compile(_JS_DECL_PREFIX + r"(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)")),
+    ("namespace", re.compile(_JS_DECL_PREFIX + r"namespace\s+([A-Za-z_$][\w$]*)")),
+    (
+        "var",
+        re.compile(
+            _JS_DECL_PREFIX
+            + r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*(?:[^=\n]|=>)+)?\s*=\s*"
+            r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::\s*[^=\n]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
+        ),
+    ),
+)
+
+# --- Go ---
+_GO_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("func", re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)")),
+    ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)")),
+    # Top-level single declarations only: indented locals inside functions must not match.
+    ("const", re.compile(r"^const\s+([A-Za-z_]\w*)")),
+    ("var", re.compile(r"^var\s+([A-Za-z_]\w*)")),
+)
+
+# Bounded generic argument list (at most one nesting level): keeps regexes linear-time.
+# Modifier prefixes use possessive quantifiers (*+, Python 3.11+) to avoid catastrophic backtracking.
+_GENERIC = r"<[^<>;(){}]*(?:<[^<>;(){}]*>[^<>;(){}]*)*>"
+
+# --- Java ---
+_JAVA_MODS = (
+    r"(?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp|"
+    r"sealed|non-sealed)\s+)*+"
+)
+_JAVA_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*" + _JAVA_MODS + r"class\s+([A-Za-z_]\w*)")),
+    (
+        "interface",
+        re.compile(r"^\s*" + _JAVA_MODS + r"(?:@\s*)?interface\s+([A-Za-z_]\w*)"),
+    ),
+    ("enum", re.compile(r"^\s*" + _JAVA_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    ("record", re.compile(r"^\s*" + _JAVA_MODS + r"record\s+([A-Za-z_]\w*)")),
+    (
+        "func",
+        re.compile(
+            r"^\s*" + _JAVA_MODS
+            + r"(?:" + _GENERIC + r"\s+)?"
+            r"(?:[A-Za-z_][\w.$]*(?:\s*" + _GENERIC + r")?(?:\s*\[\s*\])*\s+)+"
+            r"([A-Za-z_]\w*)\s*\("
+        ),
+    ),
+)
+
+# --- Kotlin ---
+_KT_FUNC_MODS = (
+    r"(?:(?:public|private|protected|internal|abstract|open|sealed|data|value|inner|enum|"
+    r"annotation|expect|actual|final|inline|tailrec|operator|infix|suspend|external|override|"
+    r"const|lateinit|companion)\s+)*+"
+)
+_KT_TYPE_MODS = (
+    r"(?:(?:public|private|protected|internal|abstract|open|sealed|data|value|inner|enum|"
+    r"annotation|expect|actual|final|inline|tailrec|operator|infix|suspend|external|override|"
+    r"const|lateinit|companion|fun)\s+)*+"
+)
+_KT_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*" + _KT_TYPE_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("interface", re.compile(r"^\s*" + _KT_TYPE_MODS + r"interface\s+([A-Za-z_]\w*)")),
+    ("object", re.compile(r"^\s*" + _KT_TYPE_MODS + r"object\s+([A-Za-z_]\w*)")),
+    (
+        "func",
+        re.compile(
+            r"^\s*" + _KT_FUNC_MODS
+            + r"fun\s+(?:<[^;(){}]*>\s*)?(?:[A-Za-z_][\w.<>?, ]*\.)?([A-Za-z_]\w*)\s*\("
+        ),
+    ),
+)
+
+# --- C# ---
+_CS_MODS = (
+    r"(?:(?:public|private|protected|internal|static|sealed|abstract|virtual|override|async|"
+    r"extern|unsafe|partial|readonly|ref|volatile)\s+)*+"
+)
+_CS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*" + _CS_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("interface", re.compile(r"^\s*" + _CS_MODS + r"interface\s+([A-Za-z_]\w*)")),
+    ("struct", re.compile(r"^\s*" + _CS_MODS + r"struct\s+([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _CS_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    (
+        "record",
+        re.compile(
+            r"^\s*" + _CS_MODS + r"record\s+(?:(?:class|struct)\s+)?([A-Za-z_]\w*)"
+        ),
+    ),
+    (
+        "func",
+        re.compile(
+            r"^\s*" + _CS_MODS
+            + r"(?:[A-Za-z_][\w.]*(?:\s*" + _GENERIC + r")?\??(?:\s*\[\s*\])*\s+)+"
+            r"([A-Za-z_]\w*)\s*(?:" + _GENERIC + r")?\s*\("
+        ),
+    ),
+)
+
+# --- Swift ---
+_SWIFT_FUNC_MODS = (
+    r"(?:(?:public|open|internal|private|fileprivate|package|static|class|final|override|"
+    r"mutating|nonmutating|required|convenience|dynamic|indirect|weak|unowned|prefix|postfix|"
+    r"infix|distributed)\s+)*+"
+)
+_SWIFT_TYPE_MODS = (
+    r"(?:(?:public|open|internal|private|fileprivate|package|static|final|override|"
+    r"mutating|nonmutating|required|convenience|dynamic|indirect|weak|unowned|prefix|postfix|"
+    r"infix|distributed)\s+)*+"
+)
+_SWIFT_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # `func` before `class` so `class func foo()` is parsed as a method, not a class named `func`.
+    ("func", re.compile(r"^\s*" + _SWIFT_FUNC_MODS + r"func\s+([A-Za-z_]\w*)")),
+    ("class", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("struct", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"struct\s+([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    ("protocol", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"protocol\s+([A-Za-z_]\w*)")),
+    (
+        "extension",
+        re.compile(
+            r"^\s*(?:(?:public|private|fileprivate|internal|open)\s+)*extension\s+([A-Za-z_][\w.]*)"
+        ),
+    ),
+)
+
+# --- Scala ---
+_SCALA_MODS = (
+    r"(?:(?:private(?:\[[^\]]*\])?|protected(?:\[[^\]]*\])?|case|sealed|abstract|final|"
+    r"implicit|lazy|override|open|transparent|inline|opaque|erased)\s+)*+"
+)
+_SCALA_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*" + _SCALA_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("object", re.compile(r"^\s*" + _SCALA_MODS + r"object\s+([A-Za-z_]\w*)")),
+    ("trait", re.compile(r"^\s*" + _SCALA_MODS + r"trait\s+([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _SCALA_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    ("func", re.compile(r"^\s*" + _SCALA_MODS + r"def\s+([A-Za-z_]\w*)")),
+)
+
+# --- C / C++ ---
+_C_FUNC_TOKEN = r"[A-Za-z_][\w:]*(?:\s*" + _GENERIC + r")?(?:\s*[*&]+)?"
+_C_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("macro", re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")),
+    ("namespace", re.compile(r"^\s*(?:inline\s+)?namespace\s+([A-Za-z_]\w*)")),
+    # `func` before type declarations so `struct Foo make_foo(...)` is treated as a function.
+    (
+        "func",
+        re.compile(
+            r"^\s*(?:" + _C_FUNC_TOKEN + r"\s+)+(?:\s*[*&]+\s*)?"
+            r"(?:(?:[A-Za-z_]\w*)::)*([A-Za-z_]\w*)\s*\("
+        ),
+    ),
+    ("typedef", re.compile(r"^\s*typedef\s+[^;{}]*?\b([A-Za-z_]\w*)\s*;")),
+    ("struct", re.compile(r"^\s*(?:typedef\s+)?(?:struct|class|union)\s+([A-Za-z_]\w*)")),
+    (
+        "enum",
+        re.compile(r"^\s*(?:typedef\s+)?enum(?:\s+(?:class|struct))?\s+([A-Za-z_]\w*)"),
+    ),
+)
+
+# --- Ruby ---
+_RB_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("func", re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[?!=]?)")),
+    ("class", re.compile(r"^\s*class\s+([A-Za-z_][\w:]*)")),
+    ("module", re.compile(r"^\s*module\s+([A-Za-z_][\w:]*)")),
+)
+
+# --- PHP ---
+_PHP_MODS = r"(?:(?:public|protected|private|static|final|abstract|readonly)\s+)*+"
+_PHP_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class", re.compile(r"^\s*" + _PHP_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("interface", re.compile(r"^\s*" + _PHP_MODS + r"interface\s+([A-Za-z_]\w*)")),
+    ("trait", re.compile(r"^\s*" + _PHP_MODS + r"trait\s+([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _PHP_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    (
+        "func",
+        re.compile(r"^\s*" + _PHP_MODS + r"function\s+&?\s*([A-Za-z_]\w*)"),
+    ),
+)
+
+# --- Lua ---
+_LUA_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("func", re.compile(r"^\s*(?:local\s+)?function\s+([A-Za-z_][\w.:]*)")),
+)
+
+# --- Shell ---
+_SH_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("func", re.compile(r"^\s*function\s+([A-Za-z_][\w-]*)")),
+    ("func", re.compile(r"^\s*([A-Za-z_][\w-]*)\s*\(\s*\)")),
+)
+
+_JS_TS_SUFFIXES = frozenset(
+    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"}
+)
+_C_HEADER_SUFFIXES = frozenset({".h", ".hpp", ".hh", ".hxx"})
+_C_SUFFIXES = _C_HEADER_SUFFIXES | {".c", ".cc", ".cpp", ".cxx"}
+_HEURISTIC_FUNC_SUFFIXES = frozenset(
+    {".java", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}
+)
+
+_SYMBOL_PATTERNS_BY_SUFFIX: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    ".gd": _GD_SYMBOL_PATTERNS,
+    ".py": _PY_SYMBOL_PATTERNS,
+    ".pyi": _PY_SYMBOL_PATTERNS,
+    ".rs": _RS_SYMBOL_PATTERNS,
+    ".go": _GO_SYMBOL_PATTERNS,
+    ".java": _JAVA_SYMBOL_PATTERNS,
+    ".cs": _CS_SYMBOL_PATTERNS,
+    ".swift": _SWIFT_SYMBOL_PATTERNS,
+    ".scala": _SCALA_SYMBOL_PATTERNS,
+    ".rb": _RB_SYMBOL_PATTERNS,
+    ".php": _PHP_SYMBOL_PATTERNS,
+    ".lua": _LUA_SYMBOL_PATTERNS,
+    **dict.fromkeys(_JS_TS_SUFFIXES, _JS_SYMBOL_PATTERNS),
+    **dict.fromkeys((".kt", ".kts"), _KT_SYMBOL_PATTERNS),
+    **dict.fromkeys(_C_SUFFIXES, _C_SYMBOL_PATTERNS),
+    **dict.fromkeys((".sh", ".bash", ".zsh"), _SH_SYMBOL_PATTERNS),
+}
+
+_PERSISTENCE_HINTS = (
+    "to_data",
+    "from_data",
+    "game_state",
+    "save",
+    "schema",
+    "migration",
+    "serializ",
+    "deserializ",
+    "persist",
+    "serde",
+)
+
+# Statement/control keywords that must never be accepted as a heuristic function name.
+_CLIKE_RESERVED_NAMES = frozenset(
+    """
+    if else for while do switch case default break continue return goto try catch finally throw throws
+    new delete sizeof alignof typeof nameof decltype static_assert assert using lock fixed checked unchecked
+    yield await co_return co_await co_yield package import instanceof super this operator typedef
+    public private protected internal abstract final sealed override static extern virtual inline constexpr
+    consteval constinit friend explicit mutable volatile register thread_local unsafe synchronized native
+    strictfp transient class struct enum union interface namespace template typename record
+    """.split()
+)
+# Keywords that cannot legally introduce a return type; checked over the prefix before the name.
+_CLIKE_PREFIX_BLOCK_WORDS = frozenset(
+    """
+    if else for while do switch case return goto break continue try catch finally throw throws new delete
+    sizeof alignof typeof nameof decltype static_assert assert using lock fixed checked unchecked yield await
+    co_return co_await co_yield package import instanceof super this typedef
+    """.split()
+)
+
+
+def _path_suffix(path: str) -> str:
+    base = path.replace("\\", "/").rsplit("/", 1)[-1]
+    dot = base.rfind(".")
+    return base[dot:].lower() if dot > 0 else ""
+
+
+def _clike_callable_ok(line: str, name: str, match: re.Match[str]) -> bool:
+    if name in _CLIKE_RESERVED_NAMES:
+        return False
+    if line.rstrip().endswith(";"):
+        return False
+    prefix = line[: match.start(1)]
+    for tok in re.finditer(r"[A-Za-z_]\w*", prefix):
+        if tok.group(0) in _CLIKE_PREFIX_BLOCK_WORDS:
+            return False
+    return True
+
+
+def _accept_symbol_match(
+    suffix: str, line: str, kind: str, name: str, match: re.Match[str]
+) -> bool:
+    if suffix in _HEURISTIC_FUNC_SUFFIXES and kind == "func":
+        return _clike_callable_ok(line, name, match)
+    return True
+
+
+def _is_public_symbol(suffix: str, line: str, name: str, kind: str) -> bool:
+    if suffix == ".rs":
+        # Bare `pub` only; `pub(crate)`, `pub(super)`, `pub(in ...)` are not public API.
+        return re.match(r"^\s*pub\s", line) is not None
+    if suffix == ".go":
+        return bool(name) and name[0].isupper()
+    if suffix in _JS_TS_SUFFIXES:
+        return re.match(r"^\s*export\b", line) is not None
+    if suffix in (".java", ".cs"):
+        return re.search(r"\b(?:public|protected)\b", line) is not None
+    if suffix == ".php":
+        return re.search(r"\bpublic\b", line) is not None
+    if suffix == ".swift":
+        return re.search(r"\b(?:public|open)\b", line) is not None
+    if suffix in (".kt", ".kts"):
+        return re.search(r"\b(?:private|internal|protected)\b", line) is None
+    if suffix == ".scala":
+        return re.search(r"\bprivate\b", line) is None
+    if suffix in _C_SUFFIXES:
+        is_static = re.search(r"\bstatic\b", line) is not None
+        if suffix in _C_HEADER_SUFFIXES:
+            return not is_static
+        return kind == "func" and not is_static
+    return not name.startswith("_")
+
+
+def _match_symbol(path: str, line: str) -> tuple[str, str, bool] | None:
+    suffix = _path_suffix(path)
+    patterns = _SYMBOL_PATTERNS_BY_SUFFIX.get(suffix)
+    if patterns is None:
+        return None
+    for kind, pat in patterns:
+        m = pat.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        if not _accept_symbol_match(suffix, line, kind, name, m):
+            continue
+        return name, kind, _is_public_symbol(suffix, line, name, kind)
+    return None
 
 
 def _match_symbol_name(path: str, line: str) -> str | None:
-    lower = path.lower()
-    if lower.endswith(".gd"):
-        patterns = _GD_SYMBOL_PATTERNS
-    elif lower.endswith(".py"):
-        patterns = _PY_SYMBOL_PATTERNS
-    else:
-        return None
-    for _, pat in patterns:
-        m = pat.match(line)
-        if m:
-            return m.group(1)
-    return None
+    hit = _match_symbol(path, line)
+    return hit[0] if hit else None
 
 
 def _extract_symbols_from_diff(
     path: str, diff_text: str
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], bool]:
     added_syms: set[str] = set()
     removed_syms: set[str] = set()
     context_syms: set[str] = set()
+    public_touched = False
     current_enclosing: str | None = None
+    current_enclosing_public = False
 
     for raw_line in diff_text.splitlines():
         if raw_line.startswith("@@"):
             ctx = raw_line[2:].strip()
             if "@@" in ctx:
                 ctx = ctx.split("@@", 1)[1].strip()
-            sym = _match_symbol_name(path, ctx)
-            current_enclosing = sym
-            if sym:
-                context_syms.add(sym)
+            hit = _match_symbol(path, ctx)
+            if hit:
+                current_enclosing, _, current_enclosing_public = hit
+                context_syms.add(current_enclosing)
+            else:
+                current_enclosing = None
+                current_enclosing_public = False
             continue
         if raw_line.startswith("+++") or raw_line.startswith("---"):
             continue
         if raw_line.startswith("+"):
             content = raw_line[1:]
-            sym = _match_symbol_name(path, content)
-            if sym:
+            hit = _match_symbol(path, content)
+            if hit:
+                sym, _, is_public = hit
                 added_syms.add(sym)
                 current_enclosing = sym
+                current_enclosing_public = is_public
+                public_touched = public_touched or is_public
             elif current_enclosing and content.strip():
                 context_syms.add(current_enclosing)
+                public_touched = public_touched or current_enclosing_public
         elif raw_line.startswith("-"):
             content = raw_line[1:]
-            sym = _match_symbol_name(path, content)
-            if sym:
+            hit = _match_symbol(path, content)
+            if hit:
+                sym, _, is_public = hit
                 removed_syms.add(sym)
+                public_touched = public_touched or is_public
             elif current_enclosing and content.strip():
                 context_syms.add(current_enclosing)
+                public_touched = public_touched or current_enclosing_public
         else:
             content = raw_line[1:] if raw_line.startswith(" ") else raw_line
-            sym = _match_symbol_name(path, content)
-            if sym:
-                current_enclosing = sym
+            hit = _match_symbol(path, content)
+            if hit:
+                current_enclosing, _, current_enclosing_public = hit
 
     both = added_syms & removed_syms
     only_added = sorted(added_syms - both)
     only_removed = sorted(removed_syms - both)
     modified = sorted((both | context_syms) - set(only_added) - set(only_removed))
-    return only_added, modified, only_removed
+    return only_added, modified, only_removed, public_touched
 
 
 def _extract_symbol_diff(diff_text: str, symbol: str) -> str:
@@ -1215,7 +1577,7 @@ class TaskChanges:
         diffs_by_path: list[tuple[str, str]] = []
         for rec in ordered:
             combined = "\n".join(rec.diffs)
-            sym_add, sym_mod, sym_rem = _extract_symbols_from_diff(rec.path, combined)
+            sym_add, sym_mod, sym_rem, sym_public = _extract_symbols_from_diff(rec.path, combined)
             summary: dict[str, Any] = {
                 "path": rec.path,
                 "action": rec.action,
@@ -1224,6 +1586,7 @@ class TaskChanges:
                 "symbols_added": sym_add,
                 "symbols_modified": sym_mod,
                 "symbols_removed": sym_rem,
+                "public_api_touched": sym_public,
             }
             if rec.from_workspace:
                 summary["source"] = "workspace"
@@ -1261,13 +1624,7 @@ class TaskChanges:
                 )
                 for f in selected
             )
-            public_api_touched = any(
-                any(
-                    not s.startswith("_")
-                    for s in (*f["symbols_added"], *f["symbols_modified"], *f["symbols_removed"])
-                )
-                for f in selected
-            )
+            public_api_touched = any(f["public_api_touched"] for f in selected)
             payload = {
                 "task_id": self.task_id,
                 "file_count": len(selected),
@@ -3952,7 +4309,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dsh_changes",
         "description": (
-            "零模型开销的旁路代码变更摘要工具：按 task_id 返回该任务改动的文件、增删行数及 GDScript/Python 符号摘要，"
+            "零模型开销的旁路代码变更摘要工具：按 task_id 返回该任务改动的文件、增删行数及多语言（Python/GDScript/Rust/JS/TS/Go/Java/Kotlin/C#/Swift/Scala/C/C++/Ruby/PHP/Lua/Shell）符号摘要与语言感知的公开 API/持久化标记，"
             "或按 path/symbol 精准提取局部 diff，帮助主模型免读大文件快速验收。"
         ),
         "inputSchema": {

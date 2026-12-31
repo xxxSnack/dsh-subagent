@@ -2447,7 +2447,7 @@ class McpServerTests(unittest.TestCase):
                 errors: list[BaseException] = []
                 result_box: list[str] = []
 
-                def _blocking_extract(path: str, diff_text: str) -> tuple[list[str], list[str], list[str]]:
+                def _blocking_extract(path: str, diff_text: str) -> tuple[list[str], list[str], list[str], bool]:
                     entered.set()
                     release.wait(timeout=5.0)
                     return orig_extract(path, diff_text)
@@ -2717,6 +2717,564 @@ class McpServerTests(unittest.TestCase):
         finally:
             manager.shutdown_all()
 
+
+
+class SymbolExtractionTests(unittest.TestCase):
+    # (path, enclosing_line, enclosing_name, public_enclosing_line, public_enclosing_name,
+    #  public_line, public_name, private_line, private_name, removed_line, removed_name)
+    LANGUAGE_CASES = (
+        (
+            "src/player.gd",
+            "class _Enclosing:",
+            "_Enclosing",
+            "class PublicEnclosing:",
+            "PublicEnclosing",
+            "func public_fn() -> void:",
+            "public_fn",
+            "func _private_fn() -> void:",
+            "_private_fn",
+            "func gone_fn() -> void:",
+            "gone_fn",
+        ),
+        (
+            "src/player.py",
+            "class _Enclosing:",
+            "_Enclosing",
+            "class PublicEnclosing:",
+            "PublicEnclosing",
+            "def public_fn(self) -> None:",
+            "public_fn",
+            "def _private_fn(self) -> None:",
+            "_private_fn",
+            "class Removed:",
+            "Removed",
+        ),
+        (
+            "src/player.pyi",
+            "class _Enclosing:",
+            "_Enclosing",
+            "class PublicEnclosing:",
+            "PublicEnclosing",
+            "def public_stub(self) -> None: ...",
+            "public_stub",
+            "def _private_stub(self) -> None: ...",
+            "_private_stub",
+            "def _removed_stub(self) -> None: ...",
+            "_removed_stub",
+        ),
+        (
+            "src/client.rs",
+            "impl Enclosing {",
+            "Enclosing",
+            "pub struct PublicEnclosing {",
+            "PublicEnclosing",
+            "pub async fn public_fn() {}",
+            "public_fn",
+            "pub(crate) fn private_fn() {}",
+            "private_fn",
+            "pub struct Removed;",
+            "Removed",
+        ),
+        (
+            "web/app.ts",
+            "class Enclosing {",
+            "Enclosing",
+            "export class PublicEnclosing {",
+            "PublicEnclosing",
+            "export async function publicFn() {",
+            "publicFn",
+            "function privateFn() {",
+            "privateFn",
+            "export class Removed {}",
+            "Removed",
+        ),
+        (
+            "src/repo.go",
+            "func (r *T) enclosing() {}",
+            "enclosing",
+            "func (r *T) PublicEnclosing() {}",
+            "PublicEnclosing",
+            "func PublicFunc() {}",
+            "PublicFunc",
+            "func privateFunc() {}",
+            "privateFunc",
+            "type Removed struct{}",
+            "Removed",
+        ),
+        (
+            "src/Service.java",
+            "class Enclosing {",
+            "Enclosing",
+            "public class PublicEnclosing {",
+            "PublicEnclosing",
+            "public static List<String> loadNames() {",
+            "loadNames",
+            "private void helper() {",
+            "helper",
+            "public class Removed {}",
+            "Removed",
+        ),
+        (
+            "src/Service.kt",
+            "private class Enclosing {",
+            "Enclosing",
+            "class PublicEnclosing {",
+            "PublicEnclosing",
+            "suspend fun loadNames(): List<String> = emptyList()",
+            "loadNames",
+            "private fun helper() {}",
+            "helper",
+            "class Removed",
+            "Removed",
+        ),
+        (
+            "src/Service.cs",
+            "internal class Enclosing {",
+            "Enclosing",
+            "public class PublicEnclosing {",
+            "PublicEnclosing",
+            "public async Task<int> Serve() {",
+            "Serve",
+            "private void Helper() {",
+            "Helper",
+            "public class Removed {}",
+            "Removed",
+        ),
+        (
+            "src/Service.swift",
+            "class Enclosing {",
+            "Enclosing",
+            "public class PublicEnclosing {",
+            "PublicEnclosing",
+            "public func serve() {",
+            "serve",
+            "func helper() {",
+            "helper",
+            "public struct Removed {}",
+            "Removed",
+        ),
+        (
+            "src/Service.scala",
+            "private class Enclosing {",
+            "Enclosing",
+            "class PublicEnclosing {",
+            "PublicEnclosing",
+            "def serve(): Unit = ()",
+            "serve",
+            "private def helper(): Unit = ()",
+            "helper",
+            "class Removed",
+            "Removed",
+        ),
+        (
+            "include/widget.h",
+            "static int enclosing(void) {",
+            "enclosing",
+            "int public_enclosing(void) {",
+            "public_enclosing",
+            "int compute_total(int x) {",
+            "compute_total",
+            "static int helper_fn(int x) {",
+            "helper_fn",
+            "struct Removed {",
+            "Removed",
+        ),
+        (
+            "src/widget.c",
+            "struct Enclosing {",
+            "Enclosing",
+            "int public_enclosing(void) {",
+            "public_enclosing",
+            "int compute_total(int x) {",
+            "compute_total",
+            "static int helper_fn(int x) {",
+            "helper_fn",
+            "struct Removed {",
+            "Removed",
+        ),
+        (
+            "lib/widget.rb",
+            "class _Enclosing",
+            "_Enclosing",
+            "class PublicEnclosing",
+            "PublicEnclosing",
+            "def public_fn",
+            "public_fn",
+            "def _private_fn",
+            "_private_fn",
+            "class Removed",
+            "Removed",
+        ),
+        (
+            "src/Controller.php",
+            "class Enclosing {",
+            "Enclosing",
+            "public function public_enclosing() {",
+            "public_enclosing",
+            "public function serve() {",
+            "serve",
+            "private function helper() {",
+            "helper",
+            "public function gone() {}",
+            "gone",
+        ),
+        (
+            "scripts/init.lua",
+            "local function _enclosing()",
+            "_enclosing",
+            "function public_enclosing()",
+            "public_enclosing",
+            "function serve()",
+            "serve",
+            "local function _helper()",
+            "_helper",
+            "function gone()",
+            "gone",
+        ),
+        (
+            "scripts/deploy.sh",
+            "_enclosing() {",
+            "_enclosing",
+            "public_enclosing() {",
+            "public_enclosing",
+            "serve() {",
+            "serve",
+            "_helper() {",
+            "_helper",
+            "gone() {",
+            "gone",
+        ),
+    )
+
+    def test_supported_suffixes_dispatch(self) -> None:
+        groups = (
+            ((".py", ".pyi"), "def foo():", "foo", True),
+            ((".gd",), "func foo():", "foo", True),
+            ((".rs",), "pub fn foo() {}", "foo", True),
+            (
+                (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"),
+                "export function foo() {}",
+                "foo",
+                True,
+            ),
+            ((".go",), "func Foo() {}", "Foo", True),
+            ((".java",), "public class Foo {}", "Foo", True),
+            ((".kt", ".kts"), "fun foo() {}", "foo", True),
+            ((".cs",), "public class Foo {}", "Foo", True),
+            ((".swift",), "public class Foo {}", "Foo", True),
+            ((".scala",), "class Foo", "Foo", True),
+            (
+                (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"),
+                "int foo(void) {",
+                "foo",
+                True,
+            ),
+            ((".rb",), "def foo", "foo", True),
+            ((".php",), "public function foo() {}", "foo", True),
+            ((".lua",), "function foo()", "foo", True),
+            ((".sh", ".bash", ".zsh"), "foo() {", "foo", True),
+        )
+        for suffixes, line, name, is_public in groups:
+            for suffix in suffixes:
+                with self.subTest(suffix=suffix, line=line):
+                    hit = mcp_server._match_symbol(f"src/file{suffix}", line)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual((hit[0], hit[2]), (name, is_public))
+                    self.assertEqual(mcp_server._match_symbol_name(f"src/file{suffix}", line), name)
+        self.assertIsNone(mcp_server._match_symbol("notes.txt", "def foo():"))
+        self.assertEqual(
+            mcp_server._extract_symbols_from_diff("notes.txt", "+def foo():\n"),
+            ([], [], [], False),
+        )
+
+    def test_each_language_added_removed_modified_and_public(self) -> None:
+        for case in self.LANGUAGE_CASES:
+            (
+                path,
+                enclosing_line,
+                enclosing_name,
+                public_enclosing_line,
+                public_enclosing_name,
+                public_line,
+                public_name,
+                private_line,
+                private_name,
+                removed_line,
+                removed_name,
+            ) = case
+            with self.subTest(path=path):
+                hit_public = mcp_server._match_symbol(path, public_line)
+                self.assertIsNotNone(hit_public, public_line)
+                self.assertEqual((hit_public[0], hit_public[2]), (public_name, True))
+                hit_private = mcp_server._match_symbol(path, private_line)
+                self.assertIsNotNone(hit_private, private_line)
+                self.assertEqual((hit_private[0], hit_private[2]), (private_name, False))
+
+                # Added (public + private), removed, and modified via hunk-header context.
+                diff = "\n".join(
+                    (
+                        f"@@ -10,3 +10,4 @@ {enclosing_line}",
+                        f"-{removed_line}",
+                        f"+{public_line}",
+                        f"+{private_line}",
+                    )
+                ) + "\n"
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(path, diff)
+                self.assertEqual(added, sorted((public_name, private_name)))
+                self.assertEqual(modified, [enclosing_name])
+                self.assertEqual(removed, [removed_name])
+                self.assertTrue(public)
+
+                # Private-only addition must not flag public API.
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                    path, f"+{private_line}\n"
+                )
+                self.assertEqual((added, modified, removed, public), ([private_name], [], [], False))
+
+                # Removed declaration carries its own public flag.
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                    path, f"-{public_line}\n"
+                )
+                self.assertEqual((added, modified, removed, public), ([], [], [public_name], True))
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                    path, f"-{private_line}\n"
+                )
+                self.assertEqual((added, modified, removed, public), ([], [], [private_name], False))
+
+                # Hunk-header context: the enclosing declaration counts as modified.
+                body_diff = (
+                    f"@@ -10,2 +10,2 @@ {enclosing_line}\n"
+                    "-    old_body\n"
+                    "+    new_body\n"
+                )
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                    path, body_diff
+                )
+                self.assertEqual((added, modified, removed), ([], [enclosing_name], []))
+                self.assertFalse(public)
+                public_body_diff = (
+                    f"@@ -10,2 +10,2 @@ {public_enclosing_line}\n"
+                    "-    old_body\n"
+                    "+    new_body\n"
+                )
+                added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                    path, public_body_diff
+                )
+                self.assertEqual((added, modified, removed), ([], [public_enclosing_name], []))
+                self.assertTrue(public)
+
+    def test_rust_realistic_hunk(self) -> None:
+        diff = "\n".join(
+            (
+                "@@ -10,6 +10,9 @@ impl DshClient {",
+                "+    pub async fn spawn_session(&self) -> Result<()> {",
+                "+    fn helper() {}",
+            )
+        ) + "\n"
+        added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+            "src/client.rs", diff
+        )
+        self.assertEqual(added, ["helper", "spawn_session"])
+        self.assertEqual(modified, ["DshClient"])
+        self.assertEqual(removed, [])
+        self.assertTrue(public)
+
+    def test_rust_declaration_forms(self) -> None:
+        cases = (
+            ("impl<T> Foo<T> {", "Foo", "impl"),
+            ("impl Display for Foo {", "Foo", "impl"),
+            ("impl<T: Clone> crate::Trait<T> for Foo<T> where T: Send {", "Foo", "impl"),
+            ('pub(crate) async unsafe extern "C" fn spawn() {}', "spawn", "func"),
+            ("pub const fn limit() -> usize {", "limit", "func"),
+            ("pub unsafe trait Marker {", "Marker", "trait"),
+            ("pub type Alias = u32;", "Alias", "type"),
+            ("pub mod auth;", "auth", "mod"),
+            ("pub union Raw {", "Raw", "union"),
+            ("pub const MAX: usize = 1;", "MAX", "const"),
+            ("pub static mut GLOBAL: u32 = 0;", "GLOBAL", "static"),
+            ("macro_rules! my_macro {", "my_macro", "macro"),
+        )
+        for line, name, kind in cases:
+            with self.subTest(line=line):
+                hit = mcp_server._match_symbol("src/lib.rs", line)
+                self.assertIsNotNone(hit)
+                self.assertEqual((hit[0], hit[1]), (name, kind))
+
+    def test_js_ts_declaration_forms(self) -> None:
+        cases = (
+            ("export async function fetchData(url) {", "fetchData", "func", True),
+            ("export default async function main() {", "main", "func", True),
+            ("function* generate() {", "generate", "func", False),
+            ("declare function ambient(): void;", "ambient", "func", False),
+            ("const handler = async (req) => req;", "handler", "var", False),
+            ("export const handler = (req) => req;", "handler", "var", True),
+            ("let mapper = x => x;", "mapper", "var", False),
+            ("var worker = function () {};", "worker", "var", False),
+            ("export const typed: (x: number) => void = (x) => {};", "typed", "var", True),
+            ("export abstract class Base {", "Base", "class", True),
+            ("export interface Props {", "Props", "interface", True),
+            ("type Id = string;", "Id", "type", False),
+            ("export type Maybe<T> = T | null;", "Maybe", "type", True),
+            ("export const enum Mode {", "Mode", "enum", True),
+            ("enum Color {", "Color", "enum", False),
+            ("export namespace Api {", "Api", "namespace", True),
+            ("export class Widget {", "Widget", "class", True),
+        )
+        for line, name, kind, is_public in cases:
+            with self.subTest(line=line):
+                hit = mcp_server._match_symbol("web/app.tsx", line)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit, (name, kind, is_public))
+
+    def test_public_rules_details(self) -> None:
+        cases = (
+            ("src/a.rs", "pub fn visible() {}", True),
+            ("src/a.rs", "pub(crate) fn crate_only() {}", False),
+            ("src/a.rs", "pub(super) fn super_only() {}", False),
+            ("src/a.rs", "pub(in crate::api) fn scoped() {}", False),
+            ("src/a.rs", "fn hidden() {}", False),
+            ("src/a.java", "protected void onEvent() {", True),
+            ("src/a.cs", "protected void OnEvent() {", True),
+            ("src/a.php", "protected function helper() {", False),
+            ("src/a.swift", "open func run() {", True),
+            ("src/a.kt", "internal fun helper() {}", False),
+            ("src/a.kt", "protected fun helper() {}", False),
+            ("src/a.scala", "private def helper(): Unit = ()", False),
+            ("include/a.hpp", "struct PublicApi {", True),
+            ("include/a.hpp", "static int helper(void) {", False),
+            ("include/a.hh", "int compute(void) {", True),
+            ("include/a.hxx", "struct Api {", True),
+            ("src/a.cc", "int compute(void) {", True),
+            ("src/a.cc", "static int helper(void) {", False),
+            ("src/a.cc", "struct Internal {", False),
+            ("src/a.cpp", "int Foo::bar() {", True),
+            ("src/a.cxx", "struct Internal {", False),
+        )
+        for path, line, expected in cases:
+            with self.subTest(path=path, line=line):
+                hit = mcp_server._match_symbol(path, line)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit[2], expected)
+
+    def test_go_and_c_family_dispatch_details(self) -> None:
+        cases = (
+            ("src/repo.go", "func (s *Service) Save() error {", "Save", True),
+            ("src/repo.go", "func (s *Service) load() error {", "load", False),
+            ("src/repo.go", "type Config struct {", "Config", True),
+            ("src/repo.go", "const MaxRetries = 3", "MaxRetries", True),
+            ("src/repo.go", "var defaultName = \"x\"", "defaultName", False),
+            ("src/widget.c", "int compute(int x) {", "compute", True),
+            ("src/widget.c", "struct Widget make_widget(void) {", "make_widget", True),
+            ("src/widget.c", "static int helper(void) {", "helper", False),
+            ("src/widget.c", "#define MAX_LEN 16", "MAX_LEN", False),
+            ("include/widget.h", "#define MAX_LEN 16", "MAX_LEN", True),
+            ("include/widget.h", "typedef unsigned long size_t;", "size_t", True),
+            ("src/widget.c", "typedef unsigned long size_t;", "size_t", False),
+        )
+        for path, line, name, expected_public in cases:
+            with self.subTest(path=path, line=line):
+                hit = mcp_server._match_symbol(path, line)
+                self.assertIsNotNone(hit)
+                self.assertEqual((hit[0], hit[2]), (name, expected_public))
+        self.assertIsNone(mcp_server._match_symbol("src/repo.go", "\tvar local = 1"))
+        self.assertIsNone(mcp_server._match_symbol("src/repo.go", "\tconst local = 1"))
+
+    def test_clike_control_flow_and_calls_produce_no_symbols(self) -> None:
+        negatives = (
+            "if (x) {",
+            "for (int i = 0; i < n; i++) {",
+            "while (ok) {",
+            "switch (k) {",
+            "catch (e) {",
+            "return foo(bar);",
+            "return foo(bar)",
+            "} else if (y) {",
+            "else if (y) {",
+            "foo(bar);",
+            "new Foo(1);",
+            "sizeof (int);",
+            "int x = foo(bar);",
+            "await foo(bar);",
+        )
+        for suffix in (".c", ".h", ".cpp", ".hpp", ".java", ".cs", ".js", ".ts"):
+            diff = "\n".join(f"+{line}" for line in negatives) + "\n"
+            for line in negatives:
+                with self.subTest(suffix=suffix, line=line):
+                    self.assertIsNone(mcp_server._match_symbol(f"src/file{suffix}", line))
+            added, modified, removed, public = mcp_server._extract_symbols_from_diff(
+                f"src/file{suffix}", diff
+            )
+            self.assertEqual((added, modified, removed, public), ([], [], [], False), suffix)
+
+    def test_summary_uses_per_file_public_flag_and_persistence_hints(self) -> None:
+        for hint in ("to_data", "from_data", "game_state", "save", "schema", "migration", "serializ", "deserializ", "persist", "serde"):
+            self.assertIn(hint, mcp_server._PERSISTENCE_HINTS)
+
+        private_diff = "@@ -1,2 +1,2 @@ fn helper() {\n-    old_body\n+    new_body\n"
+        private_snapshot = mcp_server.ChangesSnapshot(
+            task_id="t-private",
+            records=(
+                mcp_server.FileChangeSnapshot(
+                    path="src/worker.rs",
+                    action="modified",
+                    added=1,
+                    removed=1,
+                    diffs=(private_diff,),
+                    from_workspace=False,
+                ),
+            ),
+        )
+        private_summary = json.loads(
+            mcp_server.TaskChanges.from_snapshot(private_snapshot).format_changes(detail="summary")
+        )
+        self.assertFalse(private_summary["public_api_touched"])
+        self.assertFalse(private_summary["files"][0]["public_api_touched"])
+        self.assertFalse(private_summary["persistence_touched"])
+
+        public_diff = (
+            "@@ -1,2 +1,2 @@ impl Worker {\n"
+            "-    old_body\n"
+            "+    pub fn deserialize_state() {}\n"
+        )
+        public_snapshot = mcp_server.ChangesSnapshot(
+            task_id="t-public",
+            records=(
+                mcp_server.FileChangeSnapshot(
+                    path="src/worker.rs",
+                    action="modified",
+                    added=1,
+                    removed=1,
+                    diffs=(public_diff,),
+                    from_workspace=False,
+                ),
+            ),
+        )
+        public_summary = json.loads(
+            mcp_server.TaskChanges.from_snapshot(public_snapshot).format_changes(detail="summary")
+        )
+        self.assertTrue(public_summary["public_api_touched"])
+        self.assertTrue(public_summary["files"][0]["public_api_touched"])
+        self.assertTrue(public_summary["persistence_touched"])
+
+        migration_snapshot = mcp_server.ChangesSnapshot(
+            task_id="t-migration",
+            records=(
+                mcp_server.FileChangeSnapshot(
+                    path="db/migrations/001_init.sql",
+                    action="added",
+                    added=1,
+                    removed=0,
+                    diffs=("+++ db/migrations/001_init.sql\n+CREATE TABLE t (id int);\n",),
+                    from_workspace=False,
+                ),
+            ),
+        )
+        migration_summary = json.loads(
+            mcp_server.TaskChanges.from_snapshot(migration_snapshot).format_changes(detail="summary")
+        )
+        self.assertTrue(migration_summary["persistence_touched"])
+        self.assertFalse(migration_summary["public_api_touched"])
+        self.assertFalse(migration_summary["files"][0]["public_api_touched"])
 
 if __name__ == "__main__":
     unittest.main()

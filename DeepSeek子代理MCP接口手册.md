@@ -41,7 +41,7 @@
 - **旁路审查（`dsh_changes`）**：
   - 写任务结束后补查仓库内 Git 跟踪及未忽略的新文件。`source=workspace` 表示期间观察到的变化，可能含并发编辑。忽略文件、仓库外目录和取消任务需另行核对。大文件或二进制文件可能只有路径。
   - 活动任务与已归档任务（最多保留 128 条 / 1 小时）均可查询；`task_id` 必填；
-  - `detail` 默认为 `summary`（返回改动文件、增删行数、GDScript/Python 符号变更、是否触及持久化或公开 API），设为 `diff` 时可配合 `path`、`symbol`（按函数/类/变量/信号名过滤）与 `max_chars`（默认 12000，0 表示不截断）提取局部变更。
+  - `detail` 默认为 `summary`（返回改动文件、增删行数、多语言符号变更（Python/GDScript、Rust、JS/TS、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell）、是否触及持久化或公开 API），设为 `diff` 时可配合 `path`、`symbol`（按函数/类/变量/信号名过滤）与 `max_chars`（默认 12000，0 表示不截断）提取局部变更。
 - **挂起交互（`dsh_approve` / `dsh_answer`）**：
   - 遇到 `needs_approval` 或 `needs_input` 时先请用户确认，再按报告中的 `request_id` 调用对应接口原地续跑；
   - `dsh_approve` 的 `decision` 可选 `allow`、`reject`、`cancel`；`dsh_answer` 传入 `answers=[{"id":"q1","selected":["A"],"custom":"..."}]`（或设 `cancelled=true` 取消）；
