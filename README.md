@@ -40,7 +40,7 @@ dsh-subagent (mcp_server.py · 纯 Python 标准库)
   - **三池隔离 + 事件驱动等待**：拆分 `control` / `dispatch` / `wait` 线程池，等待层基于 `Condition` 事件驱动唤醒（零轮询空转）；
   - **批量缓冲日志 & Windows `dsh.cmd` 自动去壳**：`.jsonl` 采用 64KB 缓冲与节流刷盘；Windows 下自动解析标准 Electron 包装脚本直启目标可执行文件，省去中间 `cmd.exe` 层。
 - **旁路代码审查与排错维护**：
-  - `dsh_changes`：零模型开销，按 `task_id` 返回改动文件、增删行数、多语言符号摘要（Python/GDScript、Rust、JS/TS、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell）与语言感知的公开 API / 持久化 / 疑似重写（`rewritten`）标记，内置 EOL 归一化与 hunk 所属符号标注，或按 `path` / `symbol` 精准切片提取局部 diff（含大 hunk 与整文件新增）；
+  - `dsh_changes`：零模型开销，按 `task_id` 返回改动文件、增删行数、多语言符号摘要（Python/GDScript、Rust、JS/TS/Vue/Svelte、Go、Java/Kotlin/C#/Swift/Scala、C/C++、Ruby、PHP、Lua、Shell、SQL）与语言感知的公开 API / 持久化 / 疑似重写（`rewritten`）标记，内置 EOL 归一化与 hunk 所属符号标注，或按 `path` / `symbol` 精准切片提取局部 diff（含大 hunk 与整文件新增）；
   - `dsh_manage(action="trace")`：渐进式有界读取 `.jsonl` 高信号轨迹（`tail` / `outline`，工具参数优先保留 `description` 并为 `tool/call` 配对 `ok` 状态，不含思考链与结果体，不受运行期轮询冷却限制）；
   - `dsh_manage(action="compact")`：通过原生 `session/query` 向空闲存活会话执行 `/compact`。
 - **严格单写互斥 + 只读并发**：同一时刻最多允许 **1 个修改任务**占用工作区写锁；期间可自由并发任意数量的 `mode="read-only"` 或 `role="recon"` / `role="verify"` 任务。

@@ -3968,5 +3968,64 @@ class SymbolExtractionTests(unittest.TestCase):
         )
         self.assertIsNone(mcp_server._match_symbol("scripts/run.sh", "function InvalidSyntax{"))
 
+        # 8) SQL DDL extraction (schema-qualified, quoted, case-insensitive; never flags public API)
+        sql_cases = (
+            ("CREATE TABLE users (", "users"),
+            ("CREATE TABLE IF NOT EXISTS public.orders (", "orders"),
+            ("create or replace function calc_total(x int)", "calc_total"),
+            ("CREATE MATERIALIZED VIEW mv_daily AS", "mv_daily"),
+            ("CREATE UNIQUE INDEX idx_email ON users (email);", "idx_email"),
+            ("CREATE TABLE `accounts` (", "accounts"),
+            ('CREATE PROCEDURE "dbo"."sync_ledger" AS', "sync_ledger"),
+        )
+        for line, name in sql_cases:
+            with self.subTest(sql_line=line):
+                self.assertEqual(mcp_server._match_symbol("db/001.sql", line), (name, "ddl", False))
+        for bad in ("SELECT * FROM users;", "INSERT INTO users VALUES (1);", "ALTER TABLE users ADD COLUMN x INT;"):
+            with self.subTest(sql_bad=bad):
+                self.assertIsNone(mcp_server._match_symbol("db/001.sql", bad))
+
+        # 9) Vue / Svelte SFC script declarations (template/style lines ignored)
+        for path in ("web/App.vue", "web/Counter.svelte"):
+            with self.subTest(sfc=path):
+                self.assertEqual(
+                    mcp_server._match_symbol(path, "export function useCounter() {"),
+                    ("useCounter", "func", True),
+                )
+                self.assertEqual(
+                    mcp_server._match_symbol(path, "const increment = () => {"),
+                    ("increment", "var", False),
+                )
+                self.assertIsNone(mcp_server._match_symbol(path, '<button @click="increment(1)">'))
+                self.assertIsNone(mcp_server._match_symbol(path, ".btn-primary {"))
+
+        # 10) Lua local functions are private, global functions are public
+        self.assertEqual(
+            mcp_server._match_symbol("scripts/util.lua", "function M.export_fn()"),
+            ("M.export_fn", "func", True),
+        )
+        self.assertEqual(
+            mcp_server._match_symbol("scripts/util.lua", "local function helper()"),
+            ("helper", "func", False),
+        )
+
+        # 11) C++ operator overloads (and non-match on calls/declarations ending in `;`)
+        cpp_op_cases = (
+            ("Value operator+(Value a, Value b)", "operator+", True),
+            ("bool Foo::operator==(const Foo& rhs) const {", "operator==", True),
+            ("static int& operator[](size_t idx) {", "operator[]", False),
+            ("void* operator new(size_t n) {", "operator new", True),
+            ("void operator()() {", "operator()", True),
+        )
+        for line, name, is_public in cpp_op_cases:
+            with self.subTest(cpp_op=line):
+                self.assertEqual(
+                    mcp_server._match_symbol("src/val.cpp", line),
+                    (name, "func", is_public),
+                )
+        for bad in ("return operator+(a, b);", "Value operator+(Value a, Value b);"):
+            with self.subTest(cpp_op_bad=bad):
+                self.assertIsNone(mcp_server._match_symbol("src/val.cpp", bad))
+
 if __name__ == "__main__":
     unittest.main()

@@ -984,6 +984,15 @@ _C_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"([A-Za-z_]\w*)(?:" + _GENERIC + r")?::~?\1\s*\("
         ),
     ),
+    # C++ operator overloads (`Value operator+(...)`, `Foo::operator==(...)`, `operator new(...)`).
+    (
+        "func",
+        re.compile(
+            r"^\s*(?:(?!operator\b)" + _C_FUNC_TOKEN + r"\s+)*+"
+            r"(?:(?:[A-Za-z_]\w*(?:" + _GENERIC + r")?)::)*+"
+            r"(operator\s*(?:<<=|>>=|<=>|->\*|<<|>>|<=|>=|==|!=|&&|\|\||\+\+|--|->|\(\)|\[\]|[+\-*/%^&|~!=<>?,]|(?:new|delete)(?:\s*\[\s*\])?))\s*\("
+        ),
+    ),
     # `func` before type declarations so `struct Foo make_foo(...)` is treated as a function.
     (
         "func",
@@ -1031,8 +1040,21 @@ _SH_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("func", re.compile(r"^\s*([A-Za-z_][\w-]*)\s*\(\s*\)")),
 )
 
+# --- SQL ---
+_SQL_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ddl",
+        re.compile(
+            r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED|MATERIALIZED|UNIQUE|RECURSIVE)\s+)*+"
+            r"(?:TABLE|VIEW|FUNCTION|PROCEDURE|TRIGGER|INDEX|TYPE|SCHEMA|DOMAIN|SEQUENCE)\s+"
+            r"(?:IF\s+NOT\s+EXISTS\s+)?(?:[`\"\[]?[A-Za-z_]\w*[`\"\]]?\.)?[`\"\[]?([A-Za-z_]\w*)[`\"\]]?",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
 _JS_TS_SUFFIXES = frozenset(
-    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"}
+    {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"}
 )
 _C_HEADER_SUFFIXES = frozenset({".h", ".hpp", ".hh", ".hxx"})
 _C_SUFFIXES = _C_HEADER_SUFFIXES | {".c", ".cc", ".cpp", ".cxx"}
@@ -1053,6 +1075,7 @@ _SYMBOL_PATTERNS_BY_SUFFIX: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] =
     ".rb": _RB_SYMBOL_PATTERNS,
     ".php": _PHP_SYMBOL_PATTERNS,
     ".lua": _LUA_SYMBOL_PATTERNS,
+    ".sql": _SQL_SYMBOL_PATTERNS,
     **dict.fromkeys(_JS_TS_SUFFIXES, _JS_SYMBOL_PATTERNS),
     **dict.fromkeys((".kt", ".kts"), _KT_SYMBOL_PATTERNS),
     **dict.fromkeys(_C_SUFFIXES, _C_SYMBOL_PATTERNS),
@@ -1146,6 +1169,10 @@ def _is_public_symbol(suffix: str, line: str, name: str, kind: str) -> bool:
         if suffix in _C_HEADER_SUFFIXES:
             return not is_static
         return kind == "func" and not is_static
+    if suffix == ".lua":
+        return re.match(r"^\s*local\b", line) is None and not name.startswith("_")
+    if suffix == ".sql":
+        return False
     return not name.startswith("_")
 
 
