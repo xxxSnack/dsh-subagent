@@ -107,6 +107,9 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 | --- | --- | --- |
 | `--dsh-bin` | 自动探测 `PATH` | 显式指定 `dsh` 可执行文件路径 |
 | `--log-dir` | `./logs` | `.jsonl` 事件流、`.report.md` 正文与 `.stderr.log` 输出目录 |
+| `--log-max-age-days` | `7` | 日志与孤立会话绑定最大保留天数（环境变量 `DSH_LOG_MAX_AGE_DAYS`，`0` 表示不限制） |
+| `--log-max-mb` | `200` | 日志目录最大总容量 MB（环境变量 `DSH_LOG_MAX_MB`，`0` 表示不限制） |
+| `--log-max-files` | `200` | 日志/孤立会话绑定最大保留文件数（环境变量 `DSH_LOG_MAX_FILES`，`0` 表示不限制） |
 | `--repo-root` | 当前工作目录 | 默认工作区根目录（传入外部 `cwd` 时自动按目标目录探测 Git 根） |
 | `--idle-ttl` | `600.0` | 空闲温进程保留秒数（标准回退模式下上限 `MAX_WARM_WORKERS=4`） |
 | `--poll-cooldown` | `120.0` | 运行中任务重复 `dsh_manage list/status` 的冷却秒数 |

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import ctypes
 import difflib
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -183,7 +184,7 @@ def _prepare_dsh_command(explicit: str | None = None) -> tuple[list[str], dict[s
 
 def _ensure_log_dir(log_dir: Path) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
-    # 若日志目录位于 .agents/tasks 下，确保 .gdignore 存在，避免 Godot 扫描。
+    # 若日志目录位于 TASKS_ROOT_DIR（默认 ./logs）下，确保 .gdignore 存在，避免 Godot 扫描。
     try:
         log_dir.resolve().relative_to(TASKS_ROOT_DIR.resolve())
     except ValueError:
@@ -215,10 +216,171 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 CATALOG = ModelCatalog(Path(os.environ.get("DSH_MODELS_CONFIG", _THIS_DIR / "models.json")))
 DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_EFFORT = CATALOG.resolve()
-# JSON is a YAML subset. Keep this immutable snapshot alive for all child processes.
-_PATCH_DIR = tempfile.TemporaryDirectory(prefix="dsh_models_")
-PATCH_CORE = Path(_PATCH_DIR.name) / "models.yml"
-PATCH_CORE.write_text(json.dumps(CATALOG.patch(), ensure_ascii=False), encoding="utf-8")
+
+_RUNTIME_TEMP_PREFIX = "dsh_sub_"
+_RUNTIME_TEMP_RE = re.compile(r"^dsh_sub_(\d+)_[0-9a-f]+$")
+_LEGACY_TEMP_MAX_AGE_SEC = 86400.0
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """判断给定 PID 是否仍在运行（无法确认权限时保守返回 True）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _cleanup_orphan_temp_dirs(
+    base_dir: Path | None = None,
+    *,
+    now: float | None = None,
+    legacy_max_age_sec: float = _LEGACY_TEMP_MAX_AGE_SEC,
+) -> dict[str, int]:
+    """安全回收死 PID 留下的 dsh_sub_<pid>_* 目录与超 24h 的旧版补丁临时项。"""
+    root = base_dir if base_dir is not None else Path(tempfile.gettempdir())
+    cur_now = time.time() if now is None else now
+    self_pid = os.getpid()
+    removed = {"runtime_dirs": 0, "legacy_items": 0}
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return removed
+
+    for entry in entries:
+        name = entry.name
+        m = _RUNTIME_TEMP_RE.fullmatch(name)
+        if m is not None and entry.is_dir():
+            pid = int(m.group(1))
+            if pid == self_pid or _is_pid_alive(pid):
+                continue
+            try:
+                shutil.rmtree(entry, ignore_errors=False)
+                removed["runtime_dirs"] += 1
+            except OSError:
+                shutil.rmtree(entry, ignore_errors=True)
+            continue
+
+        is_legacy = (
+            (name.startswith("dsh_models_") and entry.is_dir())
+            or (name.startswith("dsh_companion_") and name.endswith(".yml") and entry.is_file())
+            or (name.startswith("dsh_add_dirs_") and name.endswith(".yml") and entry.is_file())
+        )
+        if not is_legacy:
+            continue
+        try:
+            age = cur_now - entry.stat().st_mtime
+        except OSError:
+            continue
+        if age <= legacy_max_age_sec:
+            continue
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            removed["legacy_items"] += 1
+        except OSError:
+            pass
+    return removed
+
+
+class _RuntimeTempRoot:
+    """进程级惰性临时目录：绝不在 import 时落盘，集中收口补丁与子进程临时目录。"""
+
+    def __init__(self, base_dir: Path | None = None) -> None:
+        self._base_dir = base_dir
+        self._lock = threading.Lock()
+        self._root: Path | None = None
+        self._models_patch: Path | None = None
+        self._child_tmp: Path | None = None
+        self._atexit_registered = False
+
+    def _ensure_dir_locked(self) -> Path:
+        if self._root is None or not self._root.is_dir():
+            base = self._base_dir if self._base_dir is not None else Path(tempfile.gettempdir())
+            base.mkdir(parents=True, exist_ok=True)
+            root = base / f"{_RUNTIME_TEMP_PREFIX}{os.getpid()}_{secrets.token_hex(2)}"
+            root.mkdir(parents=True, exist_ok=True)
+            self._root = root
+            self._models_patch = None
+            self._child_tmp = None
+            if not self._atexit_registered:
+                atexit.register(self.cleanup)
+                self._atexit_registered = True
+        return self._root
+
+    def ensure_dir(self) -> Path:
+        with self._lock:
+            return self._ensure_dir_locked()
+
+    def ensure_child_tmp(self) -> Path:
+        with self._lock:
+            root = self._ensure_dir_locked()
+            child = self._child_tmp
+            if child is None or not child.is_dir():
+                child = root / "child_tmp"
+                child.mkdir(parents=True, exist_ok=True)
+                self._child_tmp = child
+            return child
+
+    def ensure_models_patch(self) -> Path:
+        with self._lock:
+            root = self._ensure_dir_locked()
+            patch_path = self._models_patch
+            if patch_path is None or not patch_path.is_file():
+                patch_path = root / "models.yml"
+                # JSON is a YAML subset. Keep this immutable snapshot alive for child processes.
+                patch_path.write_text(json.dumps(CATALOG.patch(), ensure_ascii=False), encoding="utf-8")
+                self._models_patch = patch_path
+            return patch_path
+
+    def make_temp_file(self, *, prefix: str, suffix: str) -> Path:
+        root = self.ensure_dir()
+        fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(root))
+        os.close(fd)
+        return Path(tmp_name)
+
+    def cleanup(self) -> None:
+        with self._lock:
+            root = self._root
+            self._root = None
+            self._models_patch = None
+            self._child_tmp = None
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+_RUNTIME_TEMP = _RuntimeTempRoot()
+
+
+def _apply_child_temp_env(env: dict[str, str], runtime_temp: _RuntimeTempRoot) -> None:
+    child_tmp = str(runtime_temp.ensure_child_tmp())
+    env["TEMP"] = child_tmp
+    env["TMP"] = child_tmp
+    if os.name != "nt":
+        env["TMPDIR"] = child_tmp
 
 
 class SessionModel(NamedTuple):
@@ -402,6 +564,7 @@ MAX_SESSIONS_PER_WORKER = 16
 LOG_BUFFER_BYTES = 65536
 LOG_FLUSH_INTERVAL_SEC = 1.0
 CLEANUP_INTERVAL_SEC = 60.0
+LOG_GC_INTERVAL_SEC = 300.0
 MIN_WAIT_SEC = 180
 MAX_CACHED_RESULTS = 128
 RESULT_TTL = 3600.0
@@ -409,7 +572,32 @@ MANAGE_POLL_COOLDOWN_SEC = 120.0
 PROGRESS_INTERVAL_SEC = 25.0
 MAX_DIFF_BYTES_PER_TASK = 512 * 1024
 GIT_BLOB_BATCH_SIZE = 32  # 每批最多读取 32 × 512 KiB 的 Git 文件内容
+TRACE_TAIL_REVERSE_THRESHOLD_BYTES = 256 * 1024
+TRACE_TAIL_CHUNK_BYTES = 64 * 1024
+DEFAULT_LOG_MAX_AGE_DAYS = 7.0
+DEFAULT_LOG_MAX_MB = 200.0
+DEFAULT_LOG_MAX_FILES = 200
 ANTI_RECURSION_ENV = "DSH_SUBAGENT_ACTIVE"
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
 
 
 def _log_diag(msg: str) -> None:
@@ -636,6 +824,100 @@ def _extract_trace_event(frame: dict[str, Any], mode: str) -> dict[str, Any] | N
     return None
 
 
+def _read_task_trace_tail_reverse(
+    task_id: str,
+    log_path: Path,
+    *,
+    effective_limit: int,
+    budget: int,
+    chunk_size: int = TRACE_TAIL_CHUNK_BYTES,
+) -> dict[str, Any]:
+    """从大 `.jsonl` 文件末尾按块反向扫描，凑够 `effective_limit` 条匹配事件即停。"""
+    scanned_events = 0
+    matched_events = 0
+    call_ok: dict[str, bool] = {}
+    rev_candidates: list[dict[str, Any]] = []
+    stopped_early = False
+
+    with log_path.open("rb") as fp:
+        fp.seek(0, os.SEEK_END)
+        pos = fp.tell()
+        remainder = b""
+        while pos > 0 and not stopped_early:
+            read_size = min(chunk_size, pos)
+            pos -= read_size
+            fp.seek(pos, os.SEEK_SET)
+            buf = fp.read(read_size) + remainder
+            parts = buf.split(b"\n")
+            if pos > 0:
+                remainder = parts[0]
+                lines = parts[1:]
+            else:
+                remainder = b""
+                lines = parts
+            for idx in range(len(lines) - 1, -1, -1):
+                raw_line = lines[idx]
+                if not raw_line.strip():
+                    continue
+                try:
+                    frame = json.loads(raw_line.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                scanned_events += 1
+                if frame.get("method") == "session.event":
+                    params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
+                    raw_ev = params.get("event")
+                    if isinstance(raw_ev, dict) and raw_ev.get("type") == "tool/result":
+                        data = raw_ev.get("data") if isinstance(raw_ev.get("data"), dict) else {}
+                        msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                        call_id = data.get("callId") or msg.get("toolCallId")
+                        is_err = bool(data.get("isError") or msg.get("isError"))
+                        if isinstance(call_id, str) and call_id and call_id not in call_ok:
+                            call_ok[call_id] = not is_err
+                ev = _extract_trace_event(frame, "tail")
+                if ev is not None:
+                    matched_events += 1
+                    rev_candidates.append(ev)
+                    if len(rev_candidates) >= effective_limit:
+                        has_earlier = pos > 0 or any(p.strip() for p in lines[:idx])
+                        if has_earlier:
+                            stopped_early = True
+                        break
+
+    for ev in rev_candidates:
+        if ev.get("type") == "tool/call":
+            cid = ev.get("call_id")
+            if isinstance(cid, str) and cid in call_ok:
+                ev["ok"] = call_ok[cid]
+
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    for ev in rev_candidates:
+        encoded_len = len(json.dumps(ev, ensure_ascii=False)) + 2
+        if selected and used_chars + encoded_len > budget:
+            break
+        if not selected and encoded_len > budget:
+            ev = _trim_trace_event(ev, budget)
+            encoded_len = len(json.dumps(ev, ensure_ascii=False)) + 2
+        selected.append(ev)
+        used_chars += encoded_len
+    selected.reverse()
+
+    return {
+        "task_id": task_id,
+        "mode": "tail",
+        "total_events": scanned_events,
+        "matched_events": matched_events,
+        "returned": len(selected),
+        "remaining": max(0, matched_events - len(selected)),
+        "truncated": stopped_early or (len(selected) < matched_events),
+        "scan_partial": stopped_early,
+        "events": selected,
+    }
+
+
 def _read_task_trace(
     task_id: str,
     log_path: Path,
@@ -648,6 +930,19 @@ def _read_task_trace(
         raise ValueError(f"非法 trace_mode={mode!r}，仅支持 {TRACE_MODES}。")
     effective_limit = max(1, min(MAX_TRACE_LIMIT, int(limit)))
     budget = MAX_TRACE_MAX_CHARS if max_chars <= 0 else min(int(max_chars), MAX_TRACE_MAX_CHARS)
+
+    if mode == "tail":
+        try:
+            file_size = log_path.stat().st_size
+        except OSError:
+            file_size = 0
+        if file_size > TRACE_TAIL_REVERSE_THRESHOLD_BYTES:
+            return _read_task_trace_tail_reverse(
+                task_id,
+                log_path,
+                effective_limit=effective_limit,
+                budget=budget,
+            )
 
     total_events = 0
     matched_events = 0
@@ -2187,10 +2482,12 @@ class DshCompanionHost:
         cwd: Path,
         dsh_argv: list[str],
         dsh_extra_env: dict[str, str] | None = None,
+        runtime_temp: _RuntimeTempRoot | None = None,
     ) -> None:
         self.cwd = cwd.resolve()
         self.dsh_argv = list(dsh_argv)
         self.dsh_extra_env = dict(dsh_extra_env or {})
+        self._runtime_temp = runtime_temp if runtime_temp is not None else _RUNTIME_TEMP
         self.capabilities: dict[str, Any] = {}
         self.server_info: dict[str, Any] = {}
         self.stderr_lines: list[str] = []
@@ -2240,43 +2537,50 @@ class DshCompanionHost:
             "    - id: dsh-companion\n"
             f"      name: {json.dumps(plugin_path, ensure_ascii=False)}\n"
         )
-        fd, tmp_name = tempfile.mkstemp(prefix="dsh_companion_", suffix=".yml")
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        tmp_path.write_text(patch_text, encoding="utf-8")
-        self._temp_patch_path = tmp_path
+        tmp_path = self._runtime_temp.make_temp_file(prefix="dsh_companion_", suffix=".yml")
+        try:
+            tmp_path.write_text(patch_text, encoding="utf-8")
+            self._temp_patch_path = tmp_path
 
-        cmd = [
-            *self.dsh_argv,
-            "--profile",
-            "sdk-preset",
-            "--patch",
-            str(PATCH_CORE),
-            "--patch",
-            str(PATCH_SDK),
-            "--patch",
-            str(PATCH_ALL_PRESETS),
-            "--patch",
-            str(tmp_path),
-        ]
-        env = os.environ.copy()
-        if self.dsh_extra_env:
-            env.update(self.dsh_extra_env)
-        env[ANTI_RECURSION_ENV] = "1"
+            cmd = [
+                *self.dsh_argv,
+                "--profile",
+                "sdk-preset",
+                "--patch",
+                str(self._runtime_temp.ensure_models_patch()),
+                "--patch",
+                str(PATCH_SDK),
+                "--patch",
+                str(PATCH_ALL_PRESETS),
+                "--patch",
+                str(tmp_path),
+            ]
+            env = os.environ.copy()
+            if self.dsh_extra_env:
+                env.update(self.dsh_extra_env)
+            _apply_child_temp_env(env, self._runtime_temp)
+            env[ANTI_RECURSION_ENV] = "1"
 
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-        self._proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.cwd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            creationflags=creationflags,
-        )
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.cwd),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                creationflags=creationflags,
+            )
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._temp_patch_path = None
+            raise
         self._out_thread = threading.Thread(target=self._read_stdout, daemon=True, name="dsh-companion-out")
         self._err_thread = threading.Thread(target=self._read_stderr, daemon=True, name="dsh-companion-err")
         self._out_thread.start()
@@ -2517,6 +2821,7 @@ class DshSdkWorker:
         dsh_extra_env: dict[str, str] | None = None,
         on_state_change: Callable[[], None] | None = None,
         host: DshCompanionHost | None = None,
+        runtime_temp: _RuntimeTempRoot | None = None,
     ) -> None:
         self.task_id = task_id
         self.session_id = session_id
@@ -2542,6 +2847,7 @@ class DshSdkWorker:
         self.dsh_extra_env = dict(dsh_extra_env or {})
         self._on_state_change = on_state_change
         self._host = host
+        self._runtime_temp = runtime_temp if runtime_temp is not None else _RUNTIME_TEMP
         self._pending_close: Future[Any] | None = None
         self.sessions_served: int = 1
         self._served_session_ids: set[str] = {session_id}
@@ -2645,50 +2951,59 @@ class DshSdkWorker:
             "--profile",
             "sdk-preset",
             "--patch",
-            str(PATCH_CORE),
+            str(self._runtime_temp.ensure_models_patch()),
             "--patch",
             str(PATCH_SDK),
             "--patch",
             str(_THIS_DIR / f"{self.agent_mode}.yml"),
         ]
-        if self.add_dirs and self.mode == "workspace-write":
-            physical_dirs = [os.path.realpath(d) for d in self.add_dirs]
-            patch_lines = [
-                "- id: sandbox-policy",
-                "  name: \"@deepseek-ai/dsh-sandbox-policy\"",
-                "  config:",
-                "    mode: workspace-write",
-                f"    workspaceRoot: {json.dumps(os.path.realpath(str(self.cwd)), ensure_ascii=False)}",
-                "    additionalWritableRoots:",
-            ]
-            for d in physical_dirs:
-                patch_lines.append(f"      - {json.dumps(d, ensure_ascii=False)}")
-            fd, tmp_name = tempfile.mkstemp(prefix="dsh_add_dirs_", suffix=".yml")
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            tmp_path.write_text("\n".join(patch_lines) + "\n", encoding="utf-8")
-            self._temp_patch_path = tmp_path
-            cmd.extend(["--patch", str(tmp_path)])
+        tmp_path: Path | None = None
+        try:
+            if self.add_dirs and self.mode == "workspace-write":
+                physical_dirs = [os.path.realpath(d) for d in self.add_dirs]
+                patch_lines = [
+                    "- id: sandbox-policy",
+                    "  name: \"@deepseek-ai/dsh-sandbox-policy\"",
+                    "  config:",
+                    "    mode: workspace-write",
+                    f"    workspaceRoot: {json.dumps(os.path.realpath(str(self.cwd)), ensure_ascii=False)}",
+                    "    additionalWritableRoots:",
+                ]
+                for d in physical_dirs:
+                    patch_lines.append(f"      - {json.dumps(d, ensure_ascii=False)}")
+                tmp_path = self._runtime_temp.make_temp_file(prefix="dsh_add_dirs_", suffix=".yml")
+                tmp_path.write_text("\n".join(patch_lines) + "\n", encoding="utf-8")
+                self._temp_patch_path = tmp_path
+                cmd.extend(["--patch", str(tmp_path)])
 
-        env = os.environ.copy()
-        if self.dsh_extra_env:
-            env.update(self.dsh_extra_env)
-        env["DSH_PERMISSION_MODE"] = self.mode
-        env[ANTI_RECURSION_ENV] = "1"
+            env = os.environ.copy()
+            if self.dsh_extra_env:
+                env.update(self.dsh_extra_env)
+            _apply_child_temp_env(env, self._runtime_temp)
+            env["DSH_PERMISSION_MODE"] = self.mode
+            env[ANTI_RECURSION_ENV] = "1"
 
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-        self._proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.cwd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            creationflags=creationflags,
-        )
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.cwd),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                creationflags=creationflags,
+            )
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._temp_patch_path = None
+            raise
 
         self._out_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._err_thread = threading.Thread(target=self._read_stderr, daemon=True)
@@ -2742,7 +3057,7 @@ class DshSdkWorker:
             except OSError:
                 pass
 
-    def _rotate_log_file(self, task_id: str) -> None:
+    def _rotate_log_file(self, task_id: str) -> str:
         _ensure_log_dir(self.log_dir)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         new_log_path = self.log_dir / f"{stamp}_{task_id}.jsonl"
@@ -2759,6 +3074,7 @@ class DshSdkWorker:
                 "w", encoding="utf-8", newline="\n", buffering=LOG_BUFFER_BYTES
             )
             self._last_log_flush_at = time.monotonic()
+        return stamp
 
     def rebind_session(
         self,
@@ -2779,7 +3095,7 @@ class DshSdkWorker:
             if self.mode:
                 resume_params["permissionMode"] = self.mode
             self._rpc_call("session/resume", resume_params, timeout=init_timeout)
-        self._rotate_log_file(task_id)
+        stamp = self._rotate_log_file(task_id)
         with self.cond:
             self.session_id = session_id
             self.resumed_from_disk = resumed_from_disk
@@ -2788,7 +3104,7 @@ class DshSdkWorker:
             if session_id not in self._served_session_ids:
                 self._served_session_ids.add(session_id)
                 self.sessions_served += 1
-        self.prepare_turn(task_id)
+        self.prepare_turn(task_id, stamp=stamp)
 
     def is_alive(self) -> bool:
         if self._host is not None:
@@ -2799,7 +3115,7 @@ class DshSdkWorker:
             and self._proc.poll() is None
         )
 
-    def prepare_turn(self, task_id: str) -> None:
+    def prepare_turn(self, task_id: str, *, stamp: str | None = None) -> None:
         with self.cond:
             if self.closed or not self.is_alive():
                 raise RuntimeError("dsh worker 进程已退出，无法继续执行。")
@@ -2807,8 +3123,9 @@ class DshSdkWorker:
                 raise RuntimeError(f"会话 {self.session_id} 当前状态为 {self.status}，无法并发派发新回合。")
             self._turn_generation += 1
             self.task_id = task_id
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            self.report_path = self.log_dir / f"{stamp}_{self.task_id}.report.md"
+            effective_stamp = stamp if stamp is not None else datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.report_path = self.log_dir / f"{effective_stamp}_{self.task_id}.report.md"
+            self.stderr_log_path = self.log_dir / f"{effective_stamp}_{self.task_id}.stderr.log"
             self._report_written = False
             self.started_at = self.last_event_at = time.monotonic()
             self.tool_call_inputs.clear()
@@ -2915,7 +3232,8 @@ class DshSdkWorker:
 
     def start_turn(self, task_text: str, timeout: float = 30.0) -> None:
         turn_gen = self._turn_generation
-        before = _workspace_state(self.repo_root) if self.mode in WRITE_MODES else None
+        # 仅真正占用写锁的任务才采集全仓 Git 基线；只读角色（recon/verify）免做 2N 次全仓扫描。
+        before = _workspace_state(self.repo_root) if self.is_write_task else None
         prompt_params: dict[str, Any] = {
             "sessionId": self.session_id,
             "contentBlocks": [{"type": "text", "text": task_text}],
@@ -2930,13 +3248,28 @@ class DshSdkWorker:
             if self.mode:
                 prompt_params["permissionMode"] = self.mode
         try:
-            # Preserve the route across worker eviction and MCP restarts.
+            # Preserve the route across worker eviction and MCP restarts (skip rewrite if unchanged).
             binding = self.log_dir / "sessions" / f"{self.session_id}.json"
-            binding.parent.mkdir(parents=True, exist_ok=True)
-            tmp = binding.with_suffix(f".{uuid.uuid4().hex}.tmp")
             route = SessionModel(self.provider, self.model, self.reasoning_effort)
-            tmp.write_text(json.dumps(route._asdict()), encoding="utf-8")
-            tmp.replace(binding)
+            payload = json.dumps(route._asdict())
+            need_write = True
+            try:
+                if binding.is_file() and binding.read_text(encoding="utf-8") == payload:
+                    need_write = False
+            except OSError:
+                need_write = True
+            if need_write:
+                binding.parent.mkdir(parents=True, exist_ok=True)
+                tmp = binding.with_suffix(f".{uuid.uuid4().hex}.tmp")
+                try:
+                    tmp.write_text(payload, encoding="utf-8")
+                    tmp.replace(binding)
+                except Exception:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
             self._rpc_call(
                 "session/prompt",
                 prompt_params,
@@ -2997,7 +3330,7 @@ class DshSdkWorker:
             missing = [r for r in delta if r["path"] not in self._file_changes]
             self._workspace_paths.update(r["path"] for r in missing)
             self._commit_write_records_locked(missing)
-            if self.mode in WRITE_MODES and (after is None or any("diff" not in r for r in missing)):
+            if self.is_write_task and (after is None or any("diff" not in r for r in missing)):
                 self._diff_truncated = True
                 self._changes_cache = None
             self.pending_request = None
@@ -3815,12 +4148,21 @@ class DshSubagentManager:
         dsh_bin: str | None = None,
         idle_ttl: float = 600.0,
         use_companion: bool = True,
+        log_max_age_days: float = DEFAULT_LOG_MAX_AGE_DAYS,
+        log_max_mb: float = DEFAULT_LOG_MAX_MB,
+        log_max_files: int = DEFAULT_LOG_MAX_FILES,
+        cleanup_orphans: bool = True,
+        runtime_temp: _RuntimeTempRoot | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.log_dir = log_dir
         self.dsh_bin = dsh_bin
         self.idle_ttl = idle_ttl
         self.use_companion = bool(use_companion)
+        self.log_max_age_days = max(0.0, float(log_max_age_days))
+        self.log_max_mb = max(0.0, float(log_max_mb))
+        self.log_max_files = max(0, int(log_max_files))
+        self._runtime_temp = runtime_temp if runtime_temp is not None else _RUNTIME_TEMP
 
         self._lock = threading.Lock()
         self._state_cond = threading.Condition(self._lock)
@@ -3833,7 +4175,12 @@ class DshSubagentManager:
         self._companion_lock = threading.Lock()
         self._companion: DshCompanionHost | None = None
         self._companion_failed_reason: str | None = None
+        self._last_gc_at = time.monotonic()
         self._stop = threading.Event()
+        if cleanup_orphans:
+            _cleanup_orphan_temp_dirs(self._runtime_temp._base_dir)
+        if self.log_dir.is_dir():
+            self._gc_log_dir()
         self._cleaner = threading.Thread(target=self._cleanup_loop, daemon=True)
         self._cleaner.start()
 
@@ -3878,6 +4225,7 @@ class DshSubagentManager:
                     cwd=self.repo_root,
                     dsh_argv=dsh_argv,
                     dsh_extra_env=dsh_extra_env,
+                    runtime_temp=self._runtime_temp,
                 )
                 host.start()
                 self._companion = host
@@ -3908,11 +4256,149 @@ class DshSubagentManager:
             holder = self._find_active_write_holder_locked()
         return {"locked": holder is not None, "holder": holder}
 
+    def _gc_log_dir(self, *, now: float | None = None) -> dict[str, int]:
+        """按保留策略（最大天数/总 MB/文件数）安全清理已完结日志与孤立 session 文件，跳过活跃 worker。"""
+        stats = {"removed_logs": 0, "removed_sessions": 0, "removed_tmp": 0, "freed_bytes": 0}
+        if not self.log_dir.is_dir():
+            return stats
+        cur_now = time.time() if now is None else now
+        max_age_sec = self.log_max_age_days * 86400.0 if self.log_max_age_days > 0 else 0.0
+        max_bytes = int(self.log_max_mb * 1024 * 1024) if self.log_max_mb > 0 else 0
+        max_files = self.log_max_files if self.log_max_files > 0 else 0
+
+        with self._lock:
+            protected_files: set[Path] = set()
+            protected_sessions: set[str] = set(self._starting)
+            for w in self._workers.values():
+                protected_sessions.add(w.session_id)
+                for p in (w.log_path, w.report_path, w.stderr_log_path):
+                    protected_files.add(p.resolve())
+            for pending in self._cancelling.values():
+                w = pending.worker
+                protected_sessions.add(w.session_id)
+                for p in (w.log_path, w.report_path, w.stderr_log_path):
+                    protected_files.add(p.resolve())
+            for _, report in self._results.values():
+                protected_sessions.add(report.session_id)
+
+        # 1) 清理 log_dir 下的 .jsonl / .report.md / .stderr.log
+        if max_age_sec > 0 or max_bytes > 0 or max_files > 0:
+            entries: list[tuple[float, int, Path, bool]] = []
+            try:
+                for entry in self.log_dir.iterdir():
+                    if not entry.is_file():
+                        continue
+                    name = entry.name
+                    if not name.endswith((".jsonl", ".report.md", ".stderr.log")):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    is_protected = entry.resolve() in protected_files
+                    entries.append((st.st_mtime, st.st_size, entry, is_protected))
+            except OSError:
+                entries = []
+
+            entries.sort(key=lambda item: (item[0], item[2].name))
+            total_count = len(entries)
+            total_bytes = sum(item[1] for item in entries)
+            survivors: list[tuple[float, int, Path, bool]] = []
+            for mtime, size, entry, is_protected in entries:
+                if not is_protected and max_age_sec > 0 and (cur_now - mtime) > max_age_sec:
+                    try:
+                        entry.unlink(missing_ok=True)
+                        stats["removed_logs"] += 1
+                        stats["freed_bytes"] += size
+                        total_count -= 1
+                        total_bytes -= size
+                        continue
+                    except OSError:
+                        pass
+                survivors.append((mtime, size, entry, is_protected))
+
+            for _, size, entry, is_protected in survivors:
+                over_files = max_files > 0 and total_count > max_files
+                over_bytes = max_bytes > 0 and total_bytes > max_bytes
+                if not over_files and not over_bytes:
+                    break
+                if is_protected:
+                    continue
+                try:
+                    entry.unlink(missing_ok=True)
+                    stats["removed_logs"] += 1
+                    stats["freed_bytes"] += size
+                    total_count -= 1
+                    total_bytes -= size
+                except OSError:
+                    pass
+
+        # 2) 清理 sessions/ 下的超期孤立绑定与残留 .tmp
+        sessions_dir = self.log_dir / "sessions"
+        if sessions_dir.is_dir():
+            bindings: list[tuple[float, int, Path, bool]] = []
+            try:
+                for entry in sessions_dir.iterdir():
+                    if not entry.is_file():
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if entry.name.endswith(".tmp"):
+                        if (cur_now - st.st_mtime) > 60.0:
+                            try:
+                                entry.unlink(missing_ok=True)
+                                stats["removed_tmp"] += 1
+                                stats["freed_bytes"] += st.st_size
+                            except OSError:
+                                pass
+                        continue
+                    if entry.name.endswith(".json"):
+                        sid = entry.stem
+                        bindings.append((st.st_mtime, st.st_size, entry, sid in protected_sessions))
+            except OSError:
+                bindings = []
+
+            bindings.sort(key=lambda item: (item[0], item[2].name))
+            total_bindings = len(bindings)
+            binding_survivors: list[tuple[float, int, Path, bool]] = []
+            for mtime, size, entry, is_protected in bindings:
+                if not is_protected and max_age_sec > 0 and (cur_now - mtime) > max_age_sec:
+                    try:
+                        entry.unlink(missing_ok=True)
+                        stats["removed_sessions"] += 1
+                        stats["freed_bytes"] += size
+                        total_bindings -= 1
+                        continue
+                    except OSError:
+                        pass
+                binding_survivors.append((mtime, size, entry, is_protected))
+
+            if max_files > 0 and total_bindings > max_files:
+                for _, size, entry, is_protected in binding_survivors:
+                    if total_bindings <= max_files:
+                        break
+                    if is_protected:
+                        continue
+                    try:
+                        entry.unlink(missing_ok=True)
+                        stats["removed_sessions"] += 1
+                        stats["freed_bytes"] += size
+                        total_bindings -= 1
+                    except OSError:
+                        pass
+        return stats
+
     def _cleanup_loop(self) -> None:
         while not self._stop.wait(CLEANUP_INTERVAL_SEC):
             with self._lock:
                 self._prune_idle_locked()
                 self._prune_results_locked()
+            now_mono = time.monotonic()
+            if (now_mono - self._last_gc_at) >= LOG_GC_INTERVAL_SEC:
+                self._last_gc_at = now_mono
+                self._gc_log_dir()
 
     def _resolve_cwd(self, cwd_arg: str | None) -> Path:
         if not cwd_arg:
@@ -4086,12 +4572,21 @@ class DshSubagentManager:
                             raise RuntimeError("请求已取消")
                         tid = f"tsk-{uuid.uuid4().hex[:8]}"
                         self._archive_locked(worker)
-                        worker.is_write_task = is_write_task
-                        worker.prepare_turn(tid)
-                        worker.label = label
-                        self._workers[tid] = worker
-                        self._session_index[sid] = tid
-                        self._state_cond.notify_all()
+                    # 在锁外轮转新回合 .jsonl，再以同一时间戳设置 report_path/stderr_log_path，避免孤立 .report.md。
+                    stamp = worker._rotate_log_file(tid)
+                    abort = False
+                    with self._lock:
+                        abort = self._stop.is_set() or bool(cancelled and cancelled.is_set())
+                        if not abort:
+                            worker.is_write_task = is_write_task
+                            worker.prepare_turn(tid, stamp=stamp)
+                            worker.label = label
+                            self._workers[tid] = worker
+                            self._session_index[sid] = tid
+                            self._state_cond.notify_all()
+                    if abort:
+                        worker.close()
+                        raise RuntimeError("请求已取消")
                     worker.start_turn(effective_task)
                     return tid
                 with self._lock:
@@ -4201,6 +4696,7 @@ class DshSubagentManager:
             dsh_extra_env=dsh_extra_env,
             on_state_change=self.notify_waiters,
             host=host,
+            runtime_temp=self._runtime_temp,
         )
         worker.start()
 
@@ -5866,6 +6362,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="原始事件流与 stderr 日志存放目录。",
     )
     parser.add_argument(
+        "--log-max-age-days",
+        type=float,
+        default=_env_float("DSH_LOG_MAX_AGE_DAYS", DEFAULT_LOG_MAX_AGE_DAYS),
+        help="日志最大保留天数（默认 7，可通过 DSH_LOG_MAX_AGE_DAYS 覆盖；0 表示不限制）。",
+    )
+    parser.add_argument(
+        "--log-max-mb",
+        type=float,
+        default=_env_float("DSH_LOG_MAX_MB", DEFAULT_LOG_MAX_MB),
+        help="日志目录最大总容量 MB（默认 200，可通过 DSH_LOG_MAX_MB 覆盖；0 表示不限制）。",
+    )
+    parser.add_argument(
+        "--log-max-files",
+        type=int,
+        default=_env_int("DSH_LOG_MAX_FILES", DEFAULT_LOG_MAX_FILES),
+        help="日志/会话绑定最大保留文件数（默认 200，可通过 DSH_LOG_MAX_FILES 覆盖；0 表示不限制）。",
+    )
+    parser.add_argument(
         "--repo-root",
         default=str(REPO_ROOT),
         help="工作区根目录（默认自动定位仓库根）。",
@@ -5943,8 +6457,16 @@ def main(argv: list[str] | None = None) -> int:
         dsh_bin=args.dsh_bin,
         idle_ttl=args.idle_ttl,
         use_companion=not args.no_companion,
+        log_max_age_days=args.log_max_age_days,
+        log_max_mb=args.log_max_mb,
+        log_max_files=args.log_max_files,
     )
-    atexit.register(manager.shutdown_all)
+
+    def _shutdown_all() -> None:
+        manager.shutdown_all()
+        _RUNTIME_TEMP.cleanup()
+
+    atexit.register(_shutdown_all)
 
     handler = McpProtocolHandler(
         manager,
@@ -5958,7 +6480,7 @@ def main(argv: list[str] | None = None) -> int:
     def _on_signal(_signum: int, _frame: Any) -> None:
         if active_http is not None:
             threading.Thread(target=active_http.shutdown, daemon=True).start()
-        manager.shutdown_all()
+        _shutdown_all()
         raise SystemExit(0)
 
     for sig_name in ("SIGINT", "SIGTERM"):

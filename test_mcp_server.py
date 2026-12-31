@@ -15,6 +15,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import urlparse
@@ -4026,6 +4027,398 @@ class SymbolExtractionTests(unittest.TestCase):
         for bad in ("return operator+(a, b);", "Value operator+(Value a, Value b);"):
             with self.subTest(cpp_op_bad=bad):
                 self.assertIsNone(mcp_server._match_symbol("src/val.cpp", bad))
+
+class ResourceHygieneAndIoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_runtime_temp_is_lazy_centralized_and_cleans_up(self) -> None:
+        base = self.tmp_path / "temp_base"
+        base.mkdir()
+        rt = mcp_server._RuntimeTempRoot(base_dir=base)
+        self.assertEqual(list(base.iterdir()), [])
+
+        models_patch = rt.ensure_models_patch()
+        child_tmp = rt.ensure_child_tmp()
+        extra = rt.make_temp_file(prefix="dsh_companion_", suffix=".yml")
+        self.assertTrue(models_patch.is_file())
+        self.assertTrue(child_tmp.is_dir())
+        self.assertTrue(extra.is_file())
+        root_dirs = [p for p in base.iterdir() if p.name.startswith("dsh_sub_")]
+        self.assertEqual(len(root_dirs), 1)
+        self.assertEqual(models_patch.parent, root_dirs[0])
+        self.assertEqual(child_tmp.parent, root_dirs[0])
+        self.assertEqual(extra.parent, root_dirs[0])
+
+        env: dict[str, str] = {}
+        mcp_server._apply_child_temp_env(env, rt)
+        self.assertEqual(env["TEMP"], str(child_tmp))
+        self.assertEqual(env["TMP"], str(child_tmp))
+
+        rt.cleanup()
+        self.assertEqual(list(base.iterdir()), [])
+        # Idempotent cleanup
+        rt.cleanup()
+
+    def test_cleanup_orphan_temp_dirs_respects_live_pid_and_legacy_age(self) -> None:
+        base = self.tmp_path / "orphans"
+        base.mkdir()
+        now = 1_700_000_000.0
+
+        dead_dir = base / "dsh_sub_999991_abcd"
+        dead_dir.mkdir()
+        (dead_dir / "models.yml").write_text("x", encoding="utf-8")
+
+        live_dir = base / f"dsh_sub_{os.getpid()}_1234"
+        live_dir.mkdir()
+
+        mocked_live_dir = base / "dsh_sub_888882_beef"
+        mocked_live_dir.mkdir()
+
+        old_models = base / "dsh_models_old123"
+        old_models.mkdir()
+        (old_models / "models.yml").write_text("old", encoding="utf-8")
+        os.utime(old_models, (now - 90000, now - 90000))
+
+        fresh_models = base / "dsh_models_fresh"
+        fresh_models.mkdir()
+        os.utime(fresh_models, (now - 3600, now - 3600))
+
+        old_companion = base / "dsh_companion_old.yml"
+        old_companion.write_text("old", encoding="utf-8")
+        os.utime(old_companion, (now - 90000, now - 90000))
+
+        fresh_add = base / "dsh_add_dirs_fresh.yml"
+        fresh_add.write_text("fresh", encoding="utf-8")
+        os.utime(fresh_add, (now - 100, now - 100))
+
+        unrelated = base / "keep_me.txt"
+        unrelated.write_text("keep", encoding="utf-8")
+        os.utime(unrelated, (now - 200000, now - 200000))
+
+        def fake_alive(pid: int) -> bool:
+            return pid in {os.getpid(), 888882}
+
+        with patch.object(mcp_server, "_is_pid_alive", side_effect=fake_alive):
+            stats = mcp_server._cleanup_orphan_temp_dirs(base, now=now)
+
+        self.assertEqual(stats["runtime_dirs"], 1)
+        self.assertEqual(stats["legacy_items"], 2)
+        self.assertFalse(dead_dir.exists())
+        self.assertTrue(live_dir.exists())
+        self.assertTrue(mocked_live_dir.exists())
+        self.assertFalse(old_models.exists())
+        self.assertTrue(fresh_models.exists())
+        self.assertFalse(old_companion.exists())
+        self.assertTrue(fresh_add.exists())
+        self.assertTrue(unrelated.exists())
+
+    def test_exception_paths_clean_up_temp_patches_and_binding_tmp(self) -> None:
+        base = self.tmp_path / "exc_temp"
+        base.mkdir()
+        rt = mcp_server._RuntimeTempRoot(base_dir=base)
+        try:
+            host = mcp_server.DshCompanionHost(
+                cwd=self.tmp_path,
+                dsh_argv=["nonexistent_dsh_bin"],
+                runtime_temp=rt,
+            )
+            with patch.object(mcp_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+                with self.assertRaises(OSError):
+                    host.start()
+            root = rt.ensure_dir()
+            self.assertEqual(list(root.glob("dsh_companion_*.yml")), [])
+
+            worker = mcp_server.DshSdkWorker(
+                task_id="tsk-exc",
+                session_id="session-minimal-00000000-0000-0000-0000-000000000001",
+                resumed_from_disk=False,
+                agent_mode="minimal",
+                reasoning_effort="low",
+                provider=mcp_server.DEFAULT_PROVIDER,
+                model=mcp_server.DEFAULT_MODEL,
+                mode="workspace-write",
+                is_write_task=True,
+                cwd=self.tmp_path,
+                add_dirs=[str(self.tmp_path)],
+                label=None,
+                repo_root=self.tmp_path,
+                log_dir=self.tmp_path / "logs",
+                dsh_argv=["nonexistent_dsh_bin"],
+                runtime_temp=rt,
+            )
+            try:
+                with patch.object(mcp_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
+                    with self.assertRaises(OSError):
+                        worker.start()
+                self.assertEqual(list(root.glob("dsh_add_dirs_*.yml")), [])
+
+                # Binding .tmp cleanup when replace fails
+                with patch.object(Path, "replace", side_effect=OSError("locked")):
+                    worker.start_turn("hello")
+                sessions_dir = self.tmp_path / "logs" / "sessions"
+                self.assertEqual(list(sessions_dir.glob("*.tmp")), [])
+            finally:
+                worker.close(graceful=False)
+        finally:
+            rt.cleanup()
+
+    def test_readonly_roles_skip_workspace_snapshot_and_binding_dedup(self) -> None:
+        log_dir = self.tmp_path / "logs"
+        rt = mcp_server._RuntimeTempRoot(base_dir=self.tmp_path / "rt")
+        try:
+            ro_worker = mcp_server.DshSdkWorker(
+                task_id="tsk-ro",
+                session_id="session-minimal-00000000-0000-0000-0000-000000000002",
+                resumed_from_disk=False,
+                agent_mode="minimal",
+                reasoning_effort="low",
+                provider=mcp_server.DEFAULT_PROVIDER,
+                model=mcp_server.DEFAULT_MODEL,
+                mode="danger-full-access",
+                is_write_task=False,  # recon / verify
+                cwd=self.tmp_path,
+                add_dirs=[],
+                label=None,
+                repo_root=self.tmp_path,
+                log_dir=log_dir,
+                dsh_argv=["fake"],
+                runtime_temp=rt,
+            )
+            with (
+                patch.object(mcp_server, "_workspace_state", return_value=None) as ws_mock,
+                patch.object(ro_worker, "_rpc_call", return_value={}),
+                patch.object(threading.Thread, "start"),
+            ):
+                ro_worker.start_turn("first")
+                self.assertEqual(ws_mock.call_count, 0)
+                binding = log_dir / "sessions" / f"{ro_worker.session_id}.json"
+                self.assertTrue(binding.is_file())
+                with patch.object(Path, "replace") as replace_mock:
+                    ro_worker.start_turn("second")
+                    self.assertEqual(replace_mock.call_count, 0)
+            ro_worker.close(graceful=False)
+
+            rw_worker = mcp_server.DshSdkWorker(
+                task_id="tsk-rw",
+                session_id="session-minimal-00000000-0000-0000-0000-000000000003",
+                resumed_from_disk=False,
+                agent_mode="minimal",
+                reasoning_effort="low",
+                provider=mcp_server.DEFAULT_PROVIDER,
+                model=mcp_server.DEFAULT_MODEL,
+                mode="danger-full-access",
+                is_write_task=True,
+                cwd=self.tmp_path,
+                add_dirs=[],
+                label=None,
+                repo_root=self.tmp_path,
+                log_dir=log_dir,
+                dsh_argv=["fake"],
+                runtime_temp=rt,
+            )
+            with (
+                patch.object(mcp_server, "_workspace_state", return_value=None) as ws_mock,
+                patch.object(rw_worker, "_rpc_call", return_value={}),
+                patch.object(threading.Thread, "start"),
+            ):
+                rw_worker.start_turn("write")
+                self.assertEqual(ws_mock.call_count, 1)
+            rw_worker.close(graceful=False)
+        finally:
+            rt.cleanup()
+
+    def test_gc_log_dir_enforces_age_count_size_and_protects_active(self) -> None:
+        log_dir = self.tmp_path / "logs"
+        sessions_dir = log_dir / "sessions"
+        sessions_dir.mkdir(parents=True)
+        (log_dir / ".gdignore").write_text("", encoding="utf-8")
+        now = time.time()
+
+        def make_file(p: Path, size: int, age_sec: float) -> Path:
+            p.write_bytes(b"a" * size)
+            os.utime(p, (now - age_sec, now - age_sec))
+            return p
+
+        rt = mcp_server._RuntimeTempRoot(base_dir=self.tmp_path / "rt")
+        manager = mcp_server.DshSubagentManager(
+            repo_root=self.tmp_path,
+            log_dir=log_dir,
+            log_max_age_days=7.0,
+            log_max_mb=0.0,
+            log_max_files=0,
+            cleanup_orphans=False,
+            runtime_temp=rt,
+        )
+        old_log = make_file(log_dir / "20260101_000000_old.jsonl", 100, 10 * 86400)
+        mid_log = make_file(log_dir / "20260102_000000_mid.jsonl", 1024, 3600)
+        new_log = make_file(log_dir / "20260103_000000_new.jsonl", 512, 100)
+        active_log = make_file(log_dir / "20260104_000000_active.jsonl", 2048, 20 * 86400)
+        active_rep = make_file(log_dir / "20260104_000000_active.report.md", 128, 20 * 86400)
+
+        old_sess = make_file(sessions_dir / "session-old.json", 64, 10 * 86400)
+        active_sess = make_file(sessions_dir / "session-active.json", 64, 20 * 86400)
+        orphan_tmp = make_file(sessions_dir / "session-x.abcd.tmp", 64, 120)
+        fresh_tmp = make_file(sessions_dir / "session-y.efgh.tmp", 64, 10)
+        try:
+            active_worker = SimpleNamespace(
+                session_id="session-active",
+                log_path=active_log,
+                report_path=active_rep,
+                stderr_log_path=log_dir / "20260104_000000_active.stderr.log",
+            )
+            with manager._lock:
+                manager._workers["tsk-act"] = active_worker  # type: ignore[assignment]
+
+            # 1) Age limit + orphan .tmp
+            stats = manager._gc_log_dir(now=now)
+            self.assertFalse(old_log.exists())
+            self.assertFalse(old_sess.exists())
+            self.assertFalse(orphan_tmp.exists())
+            self.assertTrue(fresh_tmp.exists())
+            self.assertTrue(active_log.exists())
+            self.assertTrue(active_rep.exists())
+            self.assertTrue(active_sess.exists())
+            self.assertTrue((log_dir / ".gdignore").exists())
+            self.assertEqual(stats["removed_logs"], 1)
+            self.assertEqual(stats["removed_sessions"], 1)
+            self.assertEqual(stats["removed_tmp"], 1)
+
+            # 2) File count limit (keep active pair + newest = 3 files)
+            manager.log_max_files = 3
+            stats2 = manager._gc_log_dir(now=now)
+            self.assertFalse(mid_log.exists())
+            self.assertTrue(new_log.exists())
+            self.assertTrue(active_log.exists())
+            self.assertEqual(stats2["removed_logs"], 1)
+
+            # 3) Size limit (active pair alone > 0.0005 MB, so new_log gets removed)
+            manager.log_max_files = 0
+            manager.log_max_mb = 2200 / (1024 * 1024)
+            stats3 = manager._gc_log_dir(now=now)
+            self.assertFalse(new_log.exists())
+            self.assertTrue(active_log.exists())
+            self.assertEqual(stats3["removed_logs"], 1)
+        finally:
+            with manager._lock:
+                manager._workers.clear()
+            manager.shutdown_all()
+            rt.cleanup()
+
+    def test_trace_tail_reverse_large_file_utf8_and_ok_pairing(self) -> None:
+        log = self.tmp_path / "large_trace.jsonl"
+        with log.open("w", encoding="utf-8") as fp:
+            # Write > 300 KB of events with multi-byte UTF-8 text to cross 64 KB chunk boundaries.
+            pad = "中文测试内容_" * 40
+            for i in range(900):
+                ev = {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/call",
+                            "data": {"callId": f"c{i}", "name": "bash", "arguments": {"description": f"step-{i}-{pad[:30]}", "command": f"echo {i}"}},
+                        }
+                    },
+                }
+                fp.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                res = {
+                    "method": "session.event",
+                    "params": {
+                        "event": {
+                            "type": "tool/result",
+                            "data": {"callId": f"c{i}", "isError": (i % 7 == 0), "content": pad},
+                        }
+                    },
+                }
+                fp.write(json.dumps(res, ensure_ascii=False) + "\n")
+        self.assertGreater(log.stat().st_size, mcp_server.TRACE_TAIL_REVERSE_THRESHOLD_BYTES)
+
+        trace = mcp_server._read_task_trace("t-big", log, mode="tail", limit=6, max_chars=8000)
+        self.assertTrue(trace["scan_partial"])
+        self.assertTrue(trace["truncated"])
+        self.assertEqual(trace["returned"], 6)
+        self.assertLess(trace["total_events"], 1800)
+        calls = [ev for ev in trace["events"] if ev["type"] == "tool/call"]
+        self.assertEqual([c["call_id"] for c in calls], ["c897", "c898", "c899"])
+        for c in calls:
+            idx = int(c["call_id"][1:])
+            self.assertIs(c["ok"], idx % 7 != 0)
+            self.assertIn(f"step-{idx}-中文", c["args_preview"])
+
+    def test_same_session_reuse_rotates_jsonl_and_matches_report_basename(self) -> None:
+        log_dir = self.tmp_path / "reuse_logs"
+        rt = mcp_server._RuntimeTempRoot(base_dir=self.tmp_path / "rt")
+        manager = mcp_server.DshSubagentManager(
+            repo_root=self.tmp_path,
+            log_dir=log_dir,
+            use_companion=False,
+            dsh_bin=str(Path(__file__).resolve()),
+            cleanup_orphans=False,
+            runtime_temp=rt,
+        )
+        try:
+            # Verify via a real fake worker using start_task reuse path
+            sid = "session-minimal-00000000-0000-0000-0000-000000000009"
+            worker = mcp_server.DshSdkWorker(
+                task_id="tsk-first",
+                session_id=sid,
+                resumed_from_disk=False,
+                agent_mode="minimal",
+                reasoning_effort=mcp_server.DEFAULT_EFFORT,
+                provider=mcp_server.DEFAULT_PROVIDER,
+                model=mcp_server.DEFAULT_MODEL,
+                mode="read-only",
+                is_write_task=False,
+                cwd=self.tmp_path,
+                add_dirs=[],
+                label=None,
+                repo_root=self.tmp_path,
+                log_dir=log_dir,
+                dsh_argv=["fake"],
+                runtime_temp=rt,
+            )
+            old_log_path = worker.log_path
+            worker.status = "completed"
+            worker.finished_at = time.monotonic()
+            with manager._lock:
+                manager._workers["tsk-first"] = worker
+                manager._session_index[sid] = "tsk-first"
+
+            with (
+                patch.object(worker, "is_alive", return_value=True),
+                patch.object(worker, "start_turn"),
+            ):
+                new_tid = manager.start_task(task="round 2", session_id=sid, mode="read-only")
+
+            self.assertNotEqual(new_tid, "tsk-first")
+            old_report = manager.get_task("tsk-first")
+            self.assertEqual(Path(old_report.log_path), old_log_path)
+            self.assertNotEqual(worker.log_path, old_log_path)
+            self.assertTrue(worker.log_path.is_file())
+            self.assertEqual(worker.log_path.stem, worker.report_path.name.removesuffix(".report.md"))
+        finally:
+            worker.close(graceful=False)
+            with manager._lock:
+                manager._workers.clear()
+            manager.shutdown_all()
+            rt.cleanup()
+
+    def test_parse_args_log_retention_defaults_and_env(self) -> None:
+        env = {
+            "DSH_LOG_MAX_AGE_DAYS": "3.5",
+            "DSH_LOG_MAX_MB": "50",
+            "DSH_LOG_MAX_FILES": "42",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            ns = mcp_server.parse_args([])
+        self.assertEqual(ns.log_max_age_days, 3.5)
+        self.assertEqual(ns.log_max_mb, 50.0)
+        self.assertEqual(ns.log_max_files, 42)
+
 
 if __name__ == "__main__":
     unittest.main()

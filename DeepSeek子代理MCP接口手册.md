@@ -55,4 +55,4 @@
 ## 4. 报告元数据与进程回收
 
 - **元数据首行字段**：`task_id`、`status`、`phase`、`session_id`、`elapsed_sec`、`last_event_age_sec`、`mode`、`steps`、`tool_calls`、读写统计（`read`/`write`/`files_modified`）、Token 细分（`tokens`/`uncached_in`/`cache_read`/`out`/`peak_ctx`/`compactions`）、原始日志 `log=.jsonl`、干净正文 `report=.report.md`。
-- **缓存与回收**：服务端每 60 秒清理一次空闲超过 600 秒的进程（最多保留 4 个温进程）；内存中的归档结果与变更快照最多保留 128 条或 1 小时，服务重启后清空（磁盘上的 `.jsonl` 和 `.report.md` 保持不变）。
+- **缓存与回收**：服务端每 60 秒清理一次空闲超过 600 秒的进程（最多保留 4 个温进程）；内存中的归档结果与变更快照最多保留 128 条或 1 小时，服务重启后清空。磁盘上的 `.jsonl`/`.report.md`/`.stderr.log` 与孤立 `sessions/*.json` 按保留策略自动 GC（默认 `--log-max-age-days=7`、`--log-max-mb=200`、`--log-max-files=200`，均支持同名环境变量 `DSH_LOG_MAX_*` 覆盖，`0` 表示不限制；活跃 worker 与会话始终受保护）。临时补丁与子进程 `TEMP`/`TMP` 集中收口于惰性目录 `dsh_sub_<pid>_*`，退出时清理并在启动时回收死 PID 孤儿。
