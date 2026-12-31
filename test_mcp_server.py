@@ -3821,5 +3821,152 @@ class SymbolExtractionTests(unittest.TestCase):
             finally:
                 worker.close(graceful=False)
 
+    def test_general_multilang_syntax_and_allman_hunks(self) -> None:
+        # 1) Allman-style standalone `{` in _annotate_unified_diff_hunks (opening `{` ignored, closing `}` kept)
+        php_old = [
+            "<?php\n",
+            "class Service\n",
+            "{\n",
+            "    public function handle()\n",
+            "    {\n",
+            "        $a = 1;\n",
+            "        $b = 2;\n",
+            "        return $a + $b;\n",
+            "    }\n",
+            "    public function other()\n",
+            "    {\n",
+            "        $x = 1;\n",
+            "    }\n",
+            "}\n",
+        ]
+        php_hunk = [
+            "@@ -5,3 +5,4 @@\n",
+            "     {\n",
+            "         $a = 1;\n",
+            "+        $extra = 9;\n",
+            "         $b = 2;\n",
+        ]
+        ann_php = mcp_server._annotate_unified_diff_hunks(
+            "src/Service.php", php_hunk, php_old, php_old, is_deleted=False
+        )
+        self.assertIn("public function handle()", ann_php[0])
+
+        # Closing `}` in context must still prevent blaming a closed sibling method.
+        rs_old = [
+            "impl Store {\n",
+            "    fn read(&self) -> i32 {\n",
+            "        1\n",
+            "    }\n",
+            "    fn write(&mut self) {\n",
+            "        let a = 1;\n",
+            "    }\n",
+            "}\n",
+        ]
+        rs_hunk = [
+            "@@ -4,3 +4,4 @@\n",
+            "     }\n",
+            "     fn write(&mut self) {\n",
+            "+        let b = 2;\n",
+            "         let a = 1;\n",
+        ]
+        ann_rs = mcp_server._annotate_unified_diff_hunks(
+            "src/store.rs", rs_hunk, rs_old, rs_old, is_deleted=False
+        )
+        self.assertIn("impl Store {", ann_rs[0])
+        self.assertNotIn("fn read", ann_rs[0])
+
+        # 2) Rust impl with nested generics
+        rs_impl = "impl<'a, T: AsRef<[u8]>> std::fmt::Display for Wrapper<'a> {"
+        self.assertEqual(
+            mcp_server._match_symbol("src/lib.rs", rs_impl),
+            ("Wrapper", "impl", False),
+        )
+
+        # 3) JS/TS class methods (and strict non-matches on calls/control flow/fields)
+        js_cases = (
+            ("src/app.js", "  async fetchUser(id) {", "fetchUser", "func"),
+            ("src/app.js", "  static *items() {", "items", "func"),
+            ("src/app.js", "  get count() {", "count", "func"),
+            ("src/app.js", "  set count(v) {", "count", "func"),
+            ("src/app.js", "  constructor(opts = makeDefaults()) {", "constructor", "func"),
+            ("src/app.ts", "  public override async save<T>(cb: () => void): Promise<T> {", "save", "func"),
+            ("src/app.ts", "  protected abstract validate(x: number): boolean;", "validate", "func"),
+            ("src/app.ts", "  private reset(force: boolean): void;", "reset", "func"),
+        )
+        for path, line, name, kind in js_cases:
+            with self.subTest(path=path, line=line):
+                hit = mcp_server._match_symbol(path, line)
+                self.assertIsNotNone(hit, line)
+                self.assertEqual((hit[0], hit[1]), (name, kind))
+        for bad in (
+            "if (x) {",
+            "with (obj) {",
+            "function (x) {",
+            "foo(bar);",
+            "obj.method(x);",
+            "public name: string;",
+            "private count = 0;",
+        ):
+            with self.subTest(js_bad=bad):
+                self.assertIsNone(mcp_server._match_symbol("src/app.ts", bad))
+
+        # 4) C++ global return type and out-of-line ctors/dtors
+        cpp_cases = (
+            ("::Item ns::get::fetch()", "fetch", "func"),
+            ("Item::Item(int x)", "Item", "func"),
+            ("Item::Item(int x) :", "Item", "func"),
+            ("Item::~Item()", "Item", "func"),
+            ("ns::Item::Item(int x)", "Item", "func"),
+            ("ns::Item::~Item()", "Item", "func"),
+            ("inline Item::Item(int x)", "Item", "func"),
+        )
+        for line, name, kind in cpp_cases:
+            with self.subTest(cpp_line=line):
+                hit = mcp_server._match_symbol("src/item.cpp", line)
+                self.assertIsNotNone(hit, line)
+                self.assertEqual((hit[0], hit[1]), (name, kind))
+        for bad in ("foo::bar(x)", "std::move(x)", "Item::Item(int x);", "return Item::Item(x);"):
+            with self.subTest(cpp_bad=bad):
+                self.assertIsNone(mcp_server._match_symbol("src/item.cpp", bad))
+
+        # 5) C# explicit interface impl, @-escaped identifiers, and properties
+        cs_cases = (
+            ("void IDisposable.Dispose()", "Dispose", "func", False),
+            ("@SomeType @My_Method(int x)", "My_Method", "func", False),
+            ("public bool Name {", "Name", "var", True),
+            ("public bool Name", "Name", "var", True),
+            ("private static string? Title { get; set; }", "Title", "var", False),
+        )
+        for line, name, kind, is_public in cs_cases:
+            with self.subTest(cs_line=line):
+                hit = mcp_server._match_symbol("src/Example.cs", line)
+                self.assertEqual(hit, (name, kind, is_public))
+        for bad in ("bool localVar {", "public int field;", "public static readonly"):
+            with self.subTest(cs_bad=bad):
+                self.assertIsNone(mcp_server._match_symbol("src/Example.cs", bad))
+
+        # 6) Swift actor, init/init?/init!, subscript, inline attributes, and class regression
+        swift_cases = (
+            ("actor Cache {", "Cache", "actor", False),
+            ("class Service {", "Service", "class", False),
+            ("init(value: Int) {", "init", "func", False),
+            ("init?(value: Int) {", "init", "func", False),
+            ("init!(value: Int) {", "init", "func", False),
+            ("subscript<T>(index: Int) -> T {", "subscript", "func", False),
+            ("@objc func handle() {", "handle", "func", False),
+            ("@available(iOS 13, *) public func render() {", "render", "func", True),
+        )
+        for line, name, kind, is_public in swift_cases:
+            with self.subTest(swift_line=line):
+                hit = mcp_server._match_symbol("src/View.swift", line)
+                self.assertEqual(hit, (name, kind, is_public))
+
+        # 7) Bash function keyword requires delimiter after name
+        self.assertEqual(
+            mcp_server._match_symbol("scripts/run.sh", "function valid_fn {"),
+            ("valid_fn", "func", True),
+        )
+        self.assertIsNone(mcp_server._match_symbol("scripts/run.sh", "function InvalidSyntax{"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -748,14 +748,18 @@ _PY_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("func", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)")),
 )
 
+# Bounded generic argument list (at most one nesting level): keeps regexes linear-time.
+# Modifier prefixes use possessive quantifiers (*+, Python 3.11+) to avoid catastrophic backtracking.
+_GENERIC = r"<[^<>;(){}]*+(?:<[^<>;(){}]*+>[^<>;(){}]*+)*+>"
+
 # --- Rust ---
 _RS_VIS = r"(?:pub(?:\s*\([^)]*\))?\s+)?"
 _RS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "impl",
         re.compile(
-            r"^\s*(?:unsafe\s+)?impl\b(?:<[^>]*>)?\s+"
-            r"(?:(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)"
+            r"^\s*(?:unsafe\s+)?impl\b(?:" + _GENERIC + r")?\s+"
+            r"(?:(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)(?:\s*" + _GENERIC + r")?\s+for\s+)?([A-Za-z_]\w*)"
         ),
     ),
     (
@@ -778,6 +782,14 @@ _RS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # --- JavaScript / TypeScript ---
 _JS_DECL_PREFIX = r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?"
+_JS_METHOD_MODS = (
+    r"(?:(?:public|private|protected|static|async|override|readonly|abstract|declare|get|set)\s+)*+"
+)
+_JS_METHOD_EXPLICIT_MODS = (
+    r"(?:public|private|protected|override|abstract|declare)\b"
+)
+_JS_METHOD_PARAMS = r"\([^()]*+(?:\([^()]*+\)[^()]*+)*+\)"
+_JS_METHOD_EXCLUDED = frozenset({"function", "with", "var", "let", "const"})
 _JS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "func",
@@ -801,6 +813,24 @@ _JS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::\s*[^=\n]+)?=>|[A-Za-z_$][\w$]*\s*=>)"
         ),
     ),
+    (
+        "func",
+        re.compile(
+            r"^\s*" + _JS_METHOD_MODS + r"\*?\s*([A-Za-z_$][\w$]*)\s*"
+            + r"(?:" + _GENERIC + r")?\s*" + _JS_METHOD_PARAMS
+            + r"(?:\s*:\s*[^={;\n]+)?\s*\{"
+        ),
+    ),
+    (
+        "func",
+        re.compile(
+            r"^\s*(?=(?:(?:static|async|readonly|get|set)\s+)*+"
+            + _JS_METHOD_EXPLICIT_MODS + r")"
+            + _JS_METHOD_MODS + r"\*?\s*([A-Za-z_$][\w$]*)\s*"
+            + r"(?:" + _GENERIC + r")?\s*" + _JS_METHOD_PARAMS
+            + r"(?:\s*:\s*[^={;\n]+)?\s*(?:;|//.*|/\*.*)?$"
+        ),
+    ),
 )
 
 # --- Go ---
@@ -811,10 +841,6 @@ _GO_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("const", re.compile(r"^const\s+([A-Za-z_]\w*)")),
     ("var", re.compile(r"^var\s+([A-Za-z_]\w*)")),
 )
-
-# Bounded generic argument list (at most one nesting level): keeps regexes linear-time.
-# Modifier prefixes use possessive quantifiers (*+, Python 3.11+) to avoid catastrophic backtracking.
-_GENERIC = r"<[^<>;(){}]*(?:<[^<>;(){}]*>[^<>;(){}]*)*>"
 
 # --- Java ---
 _JAVA_MODS = (
@@ -869,49 +895,64 @@ _CS_MODS = (
     r"(?:(?:public|private|protected|internal|static|sealed|abstract|virtual|override|async|"
     r"extern|unsafe|partial|readonly|ref|volatile)\s+)*+"
 )
+_CS_ACCESS_MODS = (
+    r"(?:(?:public|private|protected|internal|static|sealed|abstract|virtual|override|"
+    r"extern|unsafe|partial|readonly|ref|volatile)\s+)++"
+)
 _CS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("class", re.compile(r"^\s*" + _CS_MODS + r"class\s+([A-Za-z_]\w*)")),
-    ("interface", re.compile(r"^\s*" + _CS_MODS + r"interface\s+([A-Za-z_]\w*)")),
-    ("struct", re.compile(r"^\s*" + _CS_MODS + r"struct\s+([A-Za-z_]\w*)")),
-    ("enum", re.compile(r"^\s*" + _CS_MODS + r"enum\s+([A-Za-z_]\w*)")),
+    ("class", re.compile(r"^\s*" + _CS_MODS + r"class\s+@?([A-Za-z_]\w*)")),
+    ("interface", re.compile(r"^\s*" + _CS_MODS + r"interface\s+@?([A-Za-z_]\w*)")),
+    ("struct", re.compile(r"^\s*" + _CS_MODS + r"struct\s+@?([A-Za-z_]\w*)")),
+    ("enum", re.compile(r"^\s*" + _CS_MODS + r"enum\s+@?([A-Za-z_]\w*)")),
     (
         "record",
         re.compile(
-            r"^\s*" + _CS_MODS + r"record\s+(?:(?:class|struct)\s+)?([A-Za-z_]\w*)"
+            r"^\s*" + _CS_MODS + r"record\s+(?:(?:class|struct)\s+)?@?([A-Za-z_]\w*)"
         ),
     ),
     (
         "func",
         re.compile(
             r"^\s*" + _CS_MODS
-            + r"(?:[A-Za-z_][\w.]*(?:\s*" + _GENERIC + r")?\??(?:\s*\[\s*\])*\s+)+"
-            r"([A-Za-z_]\w*)\s*(?:" + _GENERIC + r")?\s*\("
+            + r"(?:@?[A-Za-z_][\w.]*(?:\s*" + _GENERIC + r")?\??(?:\s*\[\s*\])*\s+)+"
+            r"(?:@?[A-Za-z_]\w*(?:\s*" + _GENERIC + r")?\.)?@?([A-Za-z_]\w*)\s*(?:" + _GENERIC + r")?\s*\("
+        ),
+    ),
+    (
+        "var",
+        re.compile(
+            r"^\s*" + _CS_ACCESS_MODS
+            + r"(?:@?[A-Za-z_][\w.]*(?:\s*" + _GENERIC + r")?\??(?:\s*\[\s*\])*\s+)"
+            r"@?([A-Za-z_]\w*)\s*(?:\{|$|//|/\*)"
         ),
     ),
 )
 
 # --- Swift ---
 _SWIFT_FUNC_MODS = (
-    r"(?:(?:public|open|internal|private|fileprivate|package|static|class|final|override|"
-    r"mutating|nonmutating|required|convenience|dynamic|indirect|weak|unowned|prefix|postfix|"
-    r"infix|distributed)\s+)*+"
+    r"(?:(?:@[A-Za-z_]\w*(?:\([^)]*\))?|public|open|internal|private|fileprivate|package|"
+    r"static|class|final|override|mutating|nonmutating|required|convenience|dynamic|"
+    r"indirect|weak|unowned|prefix|postfix|infix|distributed|nonisolated)\s+)*+"
 )
 _SWIFT_TYPE_MODS = (
-    r"(?:(?:public|open|internal|private|fileprivate|package|static|final|override|"
-    r"mutating|nonmutating|required|convenience|dynamic|indirect|weak|unowned|prefix|postfix|"
-    r"infix|distributed)\s+)*+"
+    r"(?:(?:@[A-Za-z_]\w*(?:\([^)]*\))?|public|open|internal|private|fileprivate|package|"
+    r"static|final|override|mutating|nonmutating|required|convenience|dynamic|"
+    r"indirect|weak|unowned|prefix|postfix|infix|distributed|nonisolated)\s+)*+"
 )
 _SWIFT_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # `func` before `class` so `class func foo()` is parsed as a method, not a class named `func`.
     ("func", re.compile(r"^\s*" + _SWIFT_FUNC_MODS + r"func\s+([A-Za-z_]\w*)")),
+    ("func", re.compile(r"^\s*" + _SWIFT_FUNC_MODS + r"(init)[?!]?\s*(?:" + _GENERIC + r")?\s*\(")),
+    ("func", re.compile(r"^\s*" + _SWIFT_FUNC_MODS + r"(subscript)\s*(?:" + _GENERIC + r")?\s*\(")),
     ("class", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"class\s+([A-Za-z_]\w*)")),
+    ("actor", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"actor\s+([A-Za-z_]\w*)")),
     ("struct", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"struct\s+([A-Za-z_]\w*)")),
     ("enum", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"enum\s+([A-Za-z_]\w*)")),
     ("protocol", re.compile(r"^\s*" + _SWIFT_TYPE_MODS + r"protocol\s+([A-Za-z_]\w*)")),
     (
         "extension",
         re.compile(
-            r"^\s*(?:(?:public|private|fileprivate|internal|open)\s+)*extension\s+([A-Za-z_][\w.]*)"
+            r"^\s*(?:(?:@[A-Za-z_]\w*(?:\([^)]*\))?|public|private|fileprivate|internal|open|package)\s+)*+extension\s+([A-Za-z_][\w.]*)"
         ),
     ),
 )
@@ -930,16 +971,25 @@ _SCALA_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # --- C / C++ ---
-_C_FUNC_TOKEN = r"[A-Za-z_][\w:]*(?:\s*" + _GENERIC + r")?(?:\s*[*&]+)?"
+_C_FUNC_TOKEN = r"(?:::)?[A-Za-z_][\w:]*(?:\s*" + _GENERIC + r")?(?:\s*[*&]+)?"
 _C_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("macro", re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")),
     ("namespace", re.compile(r"^\s*(?:inline\s+)?namespace\s+([A-Za-z_]\w*)")),
+    # Out-of-line C++ constructors/destructors (no return type).
+    (
+        "func",
+        re.compile(
+            r"^\s*(?:(?:inline|constexpr|explicit|virtual)\s+)*+"
+            r"(?:(?:[A-Za-z_]\w*(?:" + _GENERIC + r")?)::)*"
+            r"([A-Za-z_]\w*)(?:" + _GENERIC + r")?::~?\1\s*\("
+        ),
+    ),
     # `func` before type declarations so `struct Foo make_foo(...)` is treated as a function.
     (
         "func",
         re.compile(
             r"^\s*(?:" + _C_FUNC_TOKEN + r"\s+)+(?:\s*[*&]+\s*)?"
-            r"(?:(?:[A-Za-z_]\w*)::)*([A-Za-z_]\w*)\s*\("
+            r"(?:(?:[A-Za-z_]\w*)::)*+([A-Za-z_]\w*)\s*\("
         ),
     ),
     ("typedef", re.compile(r"^\s*typedef\s+[^;{}]*?\b([A-Za-z_]\w*)\s*;")),
@@ -977,7 +1027,7 @@ _LUA_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # --- Shell ---
 _SH_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("func", re.compile(r"^\s*function\s+([A-Za-z_][\w-]*)")),
+    ("func", re.compile(r"^\s*function\s+([A-Za-z_][\w-]*)(?:\s|\(|$)")),
     ("func", re.compile(r"^\s*([A-Za-z_][\w-]*)\s*\(\s*\)")),
 )
 
@@ -1066,6 +1116,10 @@ def _accept_symbol_match(
 ) -> bool:
     if suffix in _HEURISTIC_FUNC_SUFFIXES and kind == "func":
         return _clike_callable_ok(line, name, match)
+    if suffix in _JS_TS_SUFFIXES and kind == "func":
+        return name not in _CLIKE_RESERVED_NAMES and name not in _JS_METHOD_EXCLUDED
+    if suffix == ".cs" and kind == "var":
+        return name not in _CLIKE_RESERVED_NAMES
     return True
 
 
@@ -1227,7 +1281,8 @@ def _annotate_unified_diff_hunks(
             prefix = hln[0]
             if prefix == " ":
                 body = hln[1:]
-                if body.strip():
+                stripped = body.strip()
+                if stripped and stripped not in ("{", "(", "["):
                     ind = _line_indent(body)
                     ctx_min_indent = ind if ctx_min_indent is None else min(ctx_min_indent, ind)
             elif prefix in ("+", "-"):
