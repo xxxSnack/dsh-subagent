@@ -238,30 +238,59 @@ class CompanionUnsupportedError(RuntimeError):
 
 SUPPORTED_PROTOCOL_VERSIONS = {"2025-06-18", "2025-03-26", "2024-11-05"}
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
-SERVER_INSTRUCTIONS = (
-    "dsh-subagent delegates focused tasks to local DeepSeek Harness (`dsh --profile sdk-preset`) workers.\n"
-    "- When to delegate: keep planning, architecture decisions, routine edits, and final verification in the main model; "
-    "delegate only when explicitly requested or for large, independently verifiable batches that save context. "
-    "Never pass secrets/private data or invoke `dsh` via terminal. If an issue remains unresolved after 2 rounds, take over.\n"
-    "- agent_mode: default `minimal` (local coding/bugfixes); use `standard` only for external docs/skills/web; "
-    "use `ptc` only for 50+ file batch ops or large log aggregation (do not switch `mode` mid-session on `ptc`). "
-    "Never change `agent_mode` when resuming a `session_id`.\n"
-    "- Honor explicit user requests for provider, model and reasoning_effort exactly. Pass them as tool arguments, "
-    "never silently substitute. Check dsh_models for allowed combinations and ask if ambiguous. "
-    "Omit selection for defaults. Resume with the same provider/model or start a new session to switch. "
-    f"Default: {DEFAULT_PROVIDER}/{DEFAULT_MODEL}. Allowed reasoning_effort by model: {CATALOG.guide}.\n"
-    "- Concurrency & permissions: default `mode='danger-full-access'` (scoped via prompt + verified via `dsh_changes`/git); "
-    "strict single-writer mutex allows at most 1 active write task, while `mode='read-only'` and `role='recon'|'verify'` run concurrently.\n"
-    "- Waiting & approvals: for quick tasks (<=3 min), use `dsh_run` or `dsh_spawn` + blocking `dsh_wait` (stop when `pending_task_ids` is empty; "
-    "`dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). "
-    "For heavy tasks likely >3 min over stdio without SSE (e.g. deep investigation, large refactors/batches, long builds/tests), "
-    "proactively use `dsh_spawn` and set a long host timer of 15-30 minutes (do NOT set short 1-5 min timers or poll) before waking up to check via `dsh_manage(action='status')` or `dsh_wait`. "
-    "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
-    "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
-    "use `dsh_manage(action='trace')` for bounded high-signal `.jsonl` trace reads (bypasses cooldown) and "
-    "`dsh_manage(action='compact')` to run `/compact` via `session/query` on an alive idle/completed/failed worker.\n"
-    "- Dispatch template (write prompts in English): Goal / Scope (absolute cwd, allowed paths, exclusions) / Contract (interfaces, edge cases) / Checks (commands & criteria) / Report."
-)
+VALID_TRANSPORTS = ("stdio", "http")
+
+
+def _build_server_instructions(transport: str = "stdio") -> str:
+    if transport == "http":
+        waiting_section = (
+            "- Current transport: `http` (Streamable HTTP + SSE keep-alive). "
+            "Blocking `dsh_run` and `dsh_wait` can be used directly without stdio ~3 min hard timeouts.\n"
+            "- Waiting & approvals: use `dsh_run` for single tasks or `dsh_spawn` + blocking `dsh_wait` for parallel tasks "
+            "(stop when `pending_task_ids` is empty; `dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). "
+            "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; "
+            "reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
+        )
+    else:
+        waiting_section = (
+            "- Current transport: `stdio` (no SSE keep-alive; client single-tool calls typically hard-timeout after ~3 min).\n"
+            "- Waiting & approvals (strict task-type routing in `stdio` mode): "
+            "any task involving `role='implement'`, `reasoning_effort='max'`, multi-file code changes, "
+            "cross-file/full-repo investigation, or build/test suite runs MUST be treated as a >3 min long task. "
+            "You MUST use `dsh_spawn`, then IMMEDIATELY set a host timer (e.g. `schedule`) and end the current turn to wait for wakeup; "
+            "after wakeup, call `dsh_manage(action='status')` to collect results. "
+            "STRICTLY FORBIDDEN: calling or retrying `dsh_wait` after `dsh_spawn` on these tasks. "
+            "Timer tiers: set 5-10 minutes for regular coding/research tasks; set 15-20 minutes for large refactors, "
+            "multi-module implementations, or full test suites (if still running on wakeup, extend based on progress; "
+            "do NOT set short 1-3 min timers or poll frequently; `dsh_manage(action='list'|'status')` is poll-cooldown throttled while running). "
+            "Short-task exception: only trivial single tasks expected <=2 min (e.g. single-file read-only check or tiny Q&A) "
+            "may directly use `dsh_run` or `dsh_wait` (stop when `pending_task_ids` is empty). "
+            "On `needs_approval`, review the command first: auto-approve safe in-scope workspace commands via `dsh_approve(decision='allow')`; "
+            "reject or ask the user for destructive/out-of-scope actions. Handle `needs_input` pauses via `dsh_answer`.\n"
+        )
+    return (
+        "dsh-subagent delegates focused tasks to local DeepSeek Harness (`dsh --profile sdk-preset`) workers.\n"
+        "- When to delegate: keep planning, architecture decisions, routine edits, and final verification in the main model; "
+        "delegate only when explicitly requested or for large, independently verifiable batches that save context. "
+        "Never pass secrets/private data or invoke `dsh` via terminal. If an issue remains unresolved after 2 rounds, take over.\n"
+        "- agent_mode: default `minimal` (local coding/bugfixes); use `standard` only for external docs/skills/web; "
+        "use `ptc` only for 50+ file batch ops or large log aggregation (do not switch `mode` mid-session on `ptc`). "
+        "Never change `agent_mode` when resuming a `session_id`.\n"
+        "- Honor explicit user requests for provider, model and reasoning_effort exactly. Pass them as tool arguments, "
+        "never silently substitute. Check dsh_models for allowed combinations and ask if ambiguous. "
+        "Omit selection for defaults. Resume with the same provider/model or start a new session to switch. "
+        f"Default: {DEFAULT_PROVIDER}/{DEFAULT_MODEL}. Allowed reasoning_effort by model: {CATALOG.guide}.\n"
+        "- Concurrency & permissions: default `mode='danger-full-access'` (scoped via prompt + verified via `dsh_changes`/git); "
+        "strict single-writer mutex allows at most 1 active write task, while `mode='read-only'` and `role='recon'|'verify'` run concurrently.\n"
+        + waiting_section
+        + "- Review & control: use `dsh_changes` for zero-cost file/symbol summaries and scoped diffs; "
+        "use `dsh_manage(action='trace')` for bounded high-signal `.jsonl` trace reads (bypasses cooldown) and "
+        "`dsh_manage(action='compact')` to run `/compact` via `session/query` on an alive idle/completed/failed worker.\n"
+        "- Dispatch template (write prompts in English): Goal / Scope (absolute cwd, allowed paths, exclusions) / Contract (interfaces, edge cases) / Checks (commands & criteria) / Report."
+    )
+
+
+SERVER_INSTRUCTIONS = _build_server_instructions("stdio")
 MANAGE_ACTIONS = ("list", "status", "cancel", "cancel_all", "metrics", "trace", "compact")
 TRACE_MODES = ("tail", "outline")
 DEFAULT_TRACE_LIMIT = 20
@@ -4423,8 +4452,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "用户明确指定供应商、模型或思考等级时，必须通过对应参数原样传入，禁止擅自替换。可用组合见 dsh_models。"
             "同步运行或续跑本地 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理任务，阻塞至完成、"
-            "失败、触发审批/提问中断或超时。预计 3 分钟内完成的单任务默认首选本工具；"
-            "预计超过 3 分钟的重任务（如深度调研、大范围改造、长测试/构建）在 stdio 模式下应改用 dsh_spawn 并设定 15–30 分钟长宿主定时器。"
+            "失败、触发审批/提问中断或超时。在 stdio 模式下仅预计 ≤ 2 分钟的极短单任务（如单文件只读核对、极简问答）才允许直接调用本工具；"
+            "凡涉及 role='implement'、reasoning_effort='max'、多文件改动、跨文件/全库调研或构建/测试运行，一律视为 >3 分钟长任务，"
+            "必须改用 dsh_spawn 并立即设置宿主定时器（常规 5–10 分钟 / 大型 15–20 分钟）等待唤醒。HTTP/SSE 模式可直接阻塞调用。"
             "服务端执行严格单写互斥锁：同一时刻仅允许 1 个修改任务运行，期间可并发派发 mode='read-only' 或 role='recon'/'verify' 的只读任务。"
         ),
         "inputSchema": {
@@ -4478,8 +4508,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "用户明确指定供应商、模型或思考等级时，必须通过对应参数原样传入，禁止擅自替换。可用组合见 dsh_models。"
             "异步在后台拉起一个 DeepSeek Harness (`dsh --profile sdk-preset`) 子代理，立即返回 task_id 与 session_id，"
-            "用于并发多个只读任务、「1 写 + N 只读」并发，以及预计超过 3 分钟的重任务（如深度调研、大范围改造、长测试/构建）。"
-            "常规短任务可直接调用阻塞式 dsh_wait 等待；重任务在 stdio 模式下应主动设定 15–30 分钟的长宿主定时器后再唤醒检查（勿设 3–5 分钟短定时或高频轮询）。"
+            "用于并发多个只读任务、「1 写 + N 只读」并发，以及所有长任务（role='implement'、reasoning_effort='max'、多文件改动、跨文件/全库调研、构建/测试）。"
+            "stdio 模式下派发后必须立即设置宿主定时器（常规编码/调研 5–10 分钟，大型重构/多模块实现/全量测试 15–20 分钟；勿设 1–3 分钟短定时或高频轮询）并结束本轮等待唤醒，"
+            "醒来后再调用 dsh_manage(action='status') 收取结果，严禁在 dsh_spawn 后顺手调用或循环重试 dsh_wait。"
+            "仅预计 ≤ 2 分钟的极短任务或 HTTP/SSE 模式才允许直接使用阻塞式 dsh_wait。"
             "严格单写互斥：已有修改任务活动时允许并发派发 mode='read-only' 或 role='recon'/'verify' 任务。"
         ),
         "inputSchema": {
@@ -4514,7 +4546,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dsh_wait",
         "description": (
-            "阻塞等待后台任务（不消耗主模型额外轮次，满足条件立即返回）。审批或提问优先返回。"
+            "【超时警告】仅适用于预计 ≤ 2 分钟的极短任务或 HTTP/SSE 模式。"
+            "在 stdio 模式下客户端通常约 3 分钟硬超时，禁止对编码/调研/测试类长任务调用或反复重试 dsh_wait；"
+            "请改用 dsh_spawn + 宿主定时器（常规 5–10 分钟 / 大型 15–20 分钟）等待唤醒后调用 dsh_manage(action='status')。"
+            "阻塞等待后台任务（满足条件立即返回，审批或提问优先返回）。"
             "下一次只等待末行 pending_task_ids 中的任务，列表为空时停止等待。归档结果最多 128 条，保留 1 小时。"
         ),
         "inputSchema": {
@@ -4533,7 +4568,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "timeout_sec": {
                     "type": "integer", "default": 900, "minimum": MIN_WAIT_SEC, "maximum": 900,
-                    "description": "等待上限为 180–900 秒（默认 900）。满足条件即立即返回，无需高频轮询。",
+                    "description": "等待上限为 180–900 秒（默认 900）。【警告】仅适用于 ≤ 2 分钟极短任务或 HTTP/SSE 模式；stdio 客户端通常约 3 分钟硬超时，长任务禁止调用或重试本工具，请改用宿主定时器 + dsh_manage(action='status')。",
                 },
                 "max_final_chars": {"type": "integer", "default": 0, "minimum": 0},
             },
@@ -4587,7 +4622,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "查询或取消当前 MCP 服务端托管的 dsh 子代理会话，查看队列/写锁指标，"
             "按有界预算渐进读取 `.jsonl` 高信号事件轨迹（trace，不受冷却限制），或向空闲存活会话发送 `/compact`。"
-            "注意：任务运行中对 list/status 启用冷却限频，等待完成请直接调用阻塞式 dsh_wait，勿高频轮询。"
+            "注意：任务运行中对 list/status 启用冷却限频；stdio 模式下长任务请挂 5–15 分钟宿主定时器等待唤醒后查 status，勿高频轮询或反复调 dsh_wait；仅极短任务或 HTTP/SSE 模式可直接调 dsh_wait。"
         ),
         "inputSchema": {
             "type": "object",
@@ -4674,8 +4709,12 @@ class McpProtocolHandler:
         *,
         poll_cooldown_sec: float = MANAGE_POLL_COOLDOWN_SEC,
         progress_interval_sec: float = PROGRESS_INTERVAL_SEC,
+        transport: str = "stdio",
     ) -> None:
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError(f"transport must be one of {list(VALID_TRANSPORTS)}, got {transport!r}")
         self.manager = manager
+        self.transport = transport
         self.poll_cooldown_sec = max(0.0, float(poll_cooldown_sec))
         self.progress_interval_sec = max(0.0, float(progress_interval_sec))
         # 拆分控制、短派发与长等待三类线程池，避免长等待阻塞派发或控制查询。
@@ -4725,7 +4764,7 @@ class McpProtocolHandler:
             "protocolVersion": proto,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "dsh-subagent", "version": "0.2.0"},
-            "instructions": SERVER_INSTRUCTIONS,
+            "instructions": _build_server_instructions(self.transport),
         }
 
     def handle_tools_list(self) -> dict[str, Any]:
@@ -4928,6 +4967,25 @@ class McpProtocolHandler:
             "recent_requests": recent,
         }
 
+    def _running_guidance(self) -> str:
+        if self.transport == "http":
+            return (
+                "[transport=http] 任务仍在后台执行中；"
+                "请使用阻塞式 dsh_wait 等待完成或中断，无需高频轮询。"
+            )
+        return (
+            "[transport=stdio] 任务已在后台运行（stdio 客户端单次调用通常 ~3 分钟超时）。"
+            "请勿对编码/调研/测试等非瞬时任务调用 dsh_wait；"
+            "请立即设置 5–15 分钟宿主定时器（如 schedule）并结束本轮等待唤醒，"
+            "醒来后调用 dsh_manage(action='status') 收取结果；"
+            "中途排查进度请使用不受冷却限制的 dsh_manage(action='trace')。"
+        )
+
+    def _format_report_for_transport(self, report: TaskReport, max_final_chars: int = 0) -> str:
+        if report.status == "running":
+            return f"{report.header}\n---\n{self._running_guidance()}"
+        return report.format_report(max_final_chars)
+
     def _check_list_poll_cooldown(self, items: list[dict[str, Any]]) -> str | None:
         running_ids = [item["task_id"] for item in items if item.get("status") == "running"]
         if not running_ids or self.poll_cooldown_sec <= 0:
@@ -4937,11 +4995,19 @@ class McpProtocolHandler:
             last = self._last_running_list_poll_at
             if last is not None and (now - last) < self.poll_cooldown_sec:
                 age = int(now - last)
+                if self.transport == "http":
+                    return (
+                        f"[dsh] 轮询冷却中（距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                        f"仍有任务在后台运行 {json.dumps(running_ids)}，请直接调用阻塞式 "
+                        "dsh_wait(task_ids=..., wait_all=true, timeout_sec=900) 等待完成，勿高频轮询。"
+                        "如需中止请使用 dsh_manage(action='cancel')；如需查看高信号事件轨迹可使用 dsh_manage(action='trace')。"
+                    )
                 return (
-                    f"[dsh] 轮询冷却中（距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
-                    f"仍有任务在后台运行 {json.dumps(running_ids)}，请直接调用阻塞式 "
-                    "dsh_wait(task_ids=..., wait_all=true, timeout_sec=900) 等待完成，勿高频轮询。"
-                    "如需中止请使用 dsh_manage(action='cancel')；如需查看高信号事件轨迹可使用 dsh_manage(action='trace')。"
+                    f"[dsh] [transport=stdio] 轮询冷却中（距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                    f"仍有任务在后台运行 {json.dumps(running_ids)}。请勿高频轮询，也不要在长任务上反复调用 dsh_wait；"
+                    "请设置 5–15 分钟宿主定时器（如 schedule）等待唤醒后再调用 dsh_manage(action='status')。"
+                    "如需中途排查高信号事件轨迹，请使用不受冷却限制的 dsh_manage(action='trace')；"
+                    "如需中止请使用 dsh_manage(action='cancel')。"
                 )
             self._last_running_list_poll_at = now
         return None
@@ -4964,10 +5030,17 @@ class McpProtocolHandler:
             last = self._last_running_status_poll_at.get(task_id)
             if last is not None and (now - last) < self.poll_cooldown_sec:
                 age = int(now - last)
+                if self.transport == "http":
+                    return (
+                        f"[dsh] 轮询冷却中（task_id={task_id} 距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                        "任务仍在后台运行，请直接调用阻塞式 dsh_wait(task_ids=[...], timeout_sec=900) 等待完成，勿高频轮询。"
+                        "如需查看最新高信号事件轨迹，请使用 dsh_manage(action='trace', task_id=...)."
+                    )
                 return (
-                    f"[dsh] 轮询冷却中（task_id={task_id} 距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
-                    "任务仍在后台运行，请直接调用阻塞式 dsh_wait(task_ids=[...], timeout_sec=900) 等待完成，勿高频轮询。"
-                    "如需查看最新高信号事件轨迹，请使用 dsh_manage(action='trace', task_id=...)."
+                    f"[dsh] [transport=stdio] 轮询冷却中（task_id={task_id} 距上次查询仅 {age}s，冷却 {int(self.poll_cooldown_sec)}s）："
+                    "任务仍在后台运行。请勿高频轮询，也不要在长任务上反复调用 dsh_wait；"
+                    "请设置 5–15 分钟宿主定时器（如 schedule）等待唤醒后再调用 dsh_manage(action='status')。"
+                    "如需中途排查高信号事件轨迹，请使用不受冷却限制的 dsh_manage(action='trace', task_id=...)。"
                 )
             self._last_running_status_poll_at[task_id] = now
         return None
@@ -5017,7 +5090,7 @@ class McpProtocolHandler:
                 )[0]
                 if interrupt and interrupt.is_set():
                     self.manager.cancel_task(tid)
-                return result.format_report(max_chars), result.status == "failed"
+                return self._format_report_for_transport(result, max_chars), result.status == "failed"
 
             if name == "dsh_spawn":
                 tid = self.manager.start_task(
@@ -5033,7 +5106,7 @@ class McpProtocolHandler:
                     session_id=args.get("session_id"),
                     label=args.get("label"),
                 )
-                return self.manager.get_task(tid).format_report(), False
+                return self._format_report_for_transport(self.manager.get_task(tid)), False
 
             if name == "dsh_wait":
                 task_ids = [str(tid) for tid in (args.get("task_ids") or [])]
@@ -5048,7 +5121,7 @@ class McpProtocolHandler:
                     on_progress=on_progress,
                     progress_interval_sec=self.progress_interval_sec,
                 )
-                blocks = [w.format_report(max_final_chars=max_chars) for w in workers]
+                blocks = [self._format_report_for_transport(w, max_final_chars=max_chars) for w in workers]
                 any_failed = any(w.status == "failed" for w in workers)
                 pending = [tid for tid, w in zip(task_ids, workers) if w.status == "running"]
                 return "\n\n".join(blocks) + "\n[dsh] pending_task_ids=" + json.dumps(pending), any_failed
@@ -5070,7 +5143,7 @@ class McpProtocolHandler:
                         progress_interval_sec=self.progress_interval_sec,
                     )
                 result = self.manager.get_task(task_id)
-                return result.format_report(), result.status == "failed"
+                return self._format_report_for_transport(result), result.status == "failed"
 
             if name == "dsh_answer":
                 task_id = str(args.get("task_id", ""))
@@ -5090,7 +5163,7 @@ class McpProtocolHandler:
                         progress_interval_sec=self.progress_interval_sec,
                     )
                 result = self.manager.get_task(task_id)
-                return result.format_report(), result.status == "failed"
+                return self._format_report_for_transport(result), result.status == "failed"
 
             if name == "dsh_manage":
                 action = str(args.get("action", ""))
@@ -5106,7 +5179,7 @@ class McpProtocolHandler:
                     throttled = self._check_status_poll_cooldown(tid, result.status)
                     if throttled is not None:
                         return throttled, False
-                    return result.format_report(), result.status == "failed"
+                    return self._format_report_for_transport(result), result.status == "failed"
                 if action == "cancel":
                     worker = self.manager.cancel_task(str(args.get("task_id", "")))
                     return worker.format_report(), False
@@ -5623,6 +5696,7 @@ class McpHttpServer:
         sse_delay_sec: float = DEFAULT_SSE_DELAY_SEC,
     ) -> None:
         self.handler = handler
+        self.handler.transport = "http"
         self.host = host
         self.token = token if token else secrets.token_urlsafe(32)
         self.endpoint_file = Path(endpoint_file) if endpoint_file else None
@@ -5794,6 +5868,7 @@ def main(argv: list[str] | None = None) -> int:
         manager,
         poll_cooldown_sec=args.poll_cooldown,
         progress_interval_sec=args.progress_interval,
+        transport=args.transport,
     )
 
     active_http: McpHttpServer | None = None

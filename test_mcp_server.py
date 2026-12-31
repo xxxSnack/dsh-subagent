@@ -1542,17 +1542,28 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(err_l1, first_list)
             self.assertEqual(len(json.loads(first_list)), 1)
 
-            # 冷却期内第二次 list 被拦截并引导走阻塞 dsh_wait
+            # 冷却期内第二次 list 被拦截：stdio 模式引导宿主定时器与 status/trace，禁止推荐 timeout_sec=900 的 dsh_wait
             second_list, err_l2 = client.call_tool("dsh_manage", {"action": "list"})
             self.assertFalse(err_l2, second_list)
             self.assertIn("轮询冷却中", second_list)
-            self.assertIn("dsh_wait", second_list)
+            self.assertIn("[transport=stdio]", second_list)
+            self.assertIn("宿主定时器", second_list)
+            self.assertIn("dsh_manage(action='status')", second_list)
+            self.assertIn("dsh_manage(action='trace')", second_list)
+            self.assertNotIn("timeout_sec=900", second_list)
+            self.assertNotIn("请直接调用阻塞式", second_list)
 
-            # 首次 status 放行，冷却期内第二次 status 被拦截
+            # 首次 status 放行（running 文案同样为 stdio 指引），冷却期内第二次 status 被拦截
             first_st, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
             self.assertIn(f"task_id={tid}", first_st)
+            self.assertIn("[transport=stdio]", first_st)
+            self.assertNotIn("请使用阻塞式 dsh_wait", first_st)
             second_st, _ = client.call_tool("dsh_manage", {"action": "status", "task_id": tid})
             self.assertIn("轮询冷却中", second_st)
+            self.assertIn("[transport=stdio]", second_st)
+            self.assertIn("宿主定时器", second_st)
+            self.assertNotIn("timeout_sec=900", second_st)
+            self.assertNotIn("请直接调用阻塞式", second_st)
 
             # metrics 与 cancel 永远不受冷却限制
             metrics_raw, err_m = client.call_tool("dsh_manage", {"action": "metrics"})
@@ -1840,11 +1851,131 @@ class McpServerTests(unittest.TestCase):
                 "dsh_answer",
                 "trace",
                 "compact",
+                "Current transport: `stdio`",
+                "~3 min",
+                "5-10 minutes",
+                "15-20 minutes",
+                "dsh_manage(action='status')",
             ):
                 self.assertIn(term, instructions)
+            self.assertNotIn("15-30 minutes", instructions)
+            tools = {t["name"]: t for t in client.request("tools/list")["result"]["tools"]}
+            self.assertIn("≤ 2 分钟", tools["dsh_wait"]["description"])
+            self.assertIn("约 3 分钟", tools["dsh_wait"]["description"])
+            self.assertIn("5–10 分钟", tools["dsh_spawn"]["description"])
+            self.assertIn("15–20 分钟", tools["dsh_spawn"]["description"])
+            self.assertIn("5–10 分钟", tools["dsh_run"]["description"])
+            self.assertIn("≤ 2 分钟", tools["dsh_wait"]["inputSchema"]["properties"]["timeout_sec"]["description"])
             client.notify("notifications/initialized")
         finally:
             self.assertEqual(client.close(), 0)
+
+    def test_transport_aware_guidance_stdio_vs_http(self) -> None:
+        manager = mcp_server.DshSubagentManager(
+            repo_root=REPO_ROOT, log_dir=self.log_dir, dsh_bin=str(self.mock_dsh), idle_ttl=5.0,
+        )
+        stdio_handler = mcp_server.McpProtocolHandler(manager, poll_cooldown_sec=60.0)
+        http_handler = mcp_server.McpProtocolHandler(manager, poll_cooldown_sec=60.0)
+        http_server = mcp_server.McpHttpServer(http_handler, host="127.0.0.1", port=0)
+        try:
+            # Invalid transport rejected
+            with self.assertRaises(ValueError):
+                mcp_server.McpProtocolHandler(manager, transport="sse")
+
+            # Default handler stays stdio; McpHttpServer promotes handler to http
+            self.assertEqual(stdio_handler.transport, "stdio")
+            self.assertEqual(http_handler.transport, "http")
+
+            # initialize.instructions diverge by transport
+            stdio_instr = stdio_handler.handle_initialize({"protocolVersion": "2025-03-26"})["instructions"]
+            http_instr = http_handler.handle_initialize({"protocolVersion": "2025-03-26"})["instructions"]
+            self.assertIn("Current transport: `stdio`", stdio_instr)
+            self.assertIn("5-10 minutes", stdio_instr)
+            self.assertIn("15-20 minutes", stdio_instr)
+            self.assertIn("STRICTLY FORBIDDEN", stdio_instr)
+            self.assertIn("Current transport: `http`", http_instr)
+            self.assertIn("SSE keep-alive", http_instr)
+            self.assertNotIn("STRICTLY FORBIDDEN", http_instr)
+
+            # Spawn a running task and inspect stdio vs http guidance across spawn, wait, and cooldown
+            sp_stdio, err_s = stdio_handler.call_tool("dsh_spawn", {"task": "SLOW:2.0", "mode": "read-only"})
+            self.assertFalse(err_s, sp_stdio)
+            tid_stdio = _parse_header(sp_stdio)[0]["task_id"]
+            self.assertIn("[transport=stdio]", sp_stdio)
+            self.assertIn("schedule", sp_stdio)
+            self.assertIn("dsh_manage(action='status')", sp_stdio)
+            self.assertIn("dsh_manage(action='trace')", sp_stdio)
+            self.assertNotIn("请使用阻塞式 dsh_wait", sp_stdio)
+
+            # dsh_wait interrupted while task is still running uses stdio guidance
+            ev_stdio = threading.Event()
+            def _interrupt_stdio() -> None:
+                ev_stdio.set()
+                stdio_handler.manager.notify_waiters()
+            timer_stdio = threading.Timer(0.05, _interrupt_stdio)
+            timer_stdio.start()
+            try:
+                w_stdio, err_w = stdio_handler.call_tool(
+                    "dsh_wait", {"task_ids": [tid_stdio], "timeout_sec": 180}, interrupt=ev_stdio,
+                )
+            finally:
+                timer_stdio.cancel()
+            self.assertFalse(err_w, w_stdio)
+            self.assertIn("[transport=stdio]", w_stdio)
+            self.assertNotIn("请使用阻塞式 dsh_wait", w_stdio)
+            self.assertIn(f'pending_task_ids=["{tid_stdio}"]', w_stdio)
+
+            # stdio list/status cooldown omits dsh_wait(timeout_sec=900) template
+            stdio_handler.call_tool("dsh_manage", {"action": "list"})
+            cd_list_stdio, _ = stdio_handler.call_tool("dsh_manage", {"action": "list"})
+            self.assertIn("[transport=stdio]", cd_list_stdio)
+            self.assertIn("schedule", cd_list_stdio)
+            self.assertNotIn("timeout_sec=900", cd_list_stdio)
+            self.assertNotIn("请直接调用阻塞式", cd_list_stdio)
+
+            stdio_handler.call_tool("dsh_manage", {"action": "status", "task_id": tid_stdio})
+            cd_st_stdio, _ = stdio_handler.call_tool("dsh_manage", {"action": "status", "task_id": tid_stdio})
+            self.assertIn("[transport=stdio]", cd_st_stdio)
+            self.assertIn("schedule", cd_st_stdio)
+            self.assertNotIn("timeout_sec=900", cd_st_stdio)
+            self.assertNotIn("请直接调用阻塞式", cd_st_stdio)
+
+            # http mode retains blocking dsh_wait guidance on spawn, wait, and cooldown
+            sp_http, err_h = http_handler.call_tool("dsh_spawn", {"task": "SLOW:2.0", "mode": "read-only"})
+            self.assertFalse(err_h, sp_http)
+            tid_http = _parse_header(sp_http)[0]["task_id"]
+            self.assertIn("[transport=http]", sp_http)
+            self.assertIn("请使用阻塞式 dsh_wait", sp_http)
+
+            ev_http = threading.Event()
+            def _interrupt_http() -> None:
+                ev_http.set()
+                http_handler.manager.notify_waiters()
+            timer_http = threading.Timer(0.05, _interrupt_http)
+            timer_http.start()
+            try:
+                w_http, err_wh = http_handler.call_tool(
+                    "dsh_wait", {"task_ids": [tid_http], "timeout_sec": 180}, interrupt=ev_http,
+                )
+            finally:
+                timer_http.cancel()
+            self.assertFalse(err_wh, w_http)
+            self.assertIn("[transport=http]", w_http)
+            self.assertIn("请使用阻塞式 dsh_wait", w_http)
+
+            http_handler.call_tool("dsh_manage", {"action": "list"})
+            cd_list_http, _ = http_handler.call_tool("dsh_manage", {"action": "list"})
+            self.assertIn("dsh_wait(task_ids=..., wait_all=true, timeout_sec=900)", cd_list_http)
+
+            http_handler.call_tool("dsh_manage", {"action": "status", "task_id": tid_http})
+            cd_st_http, _ = http_handler.call_tool("dsh_manage", {"action": "status", "task_id": tid_http})
+            self.assertIn("dsh_wait(task_ids=[...], timeout_sec=900)", cd_st_http)
+
+            stdio_handler.call_tool("dsh_manage", {"action": "cancel", "task_id": tid_stdio})
+            http_handler.call_tool("dsh_manage", {"action": "cancel", "task_id": tid_http})
+        finally:
+            http_server.close()
+            stdio_handler.shutdown()
 
     def test_trace_preserves_counts_order_and_whitespace(self) -> None:
         log = self.tmp_path / "trace.jsonl"
@@ -2176,6 +2307,8 @@ class McpServerTests(unittest.TestCase):
             init_resp = json.loads(data.decode("utf-8"))
             self.assertIn("instructions", init_resp["result"])
             self.assertIn("compact", init_resp["result"]["instructions"])
+            self.assertIn("Current transport: `http`", init_resp["result"]["instructions"])
+            self.assertIn("SSE keep-alive", init_resp["result"]["instructions"])
 
             # 5) Notification returns 202 Accepted
             notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")

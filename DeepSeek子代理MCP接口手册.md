@@ -7,9 +7,9 @@
 | 工具 | 用途 |
 | --- | --- |
 | `dsh_models` | 无参数，返回 `default` 和已启用的 `models`，每项含 `provider`、`model`、`reasoning_efforts`、`default_effort` |
-| `dsh_run` | 同步运行或续跑单个任务（单任务尤其是修改任务的首选） |
-| `dsh_spawn` | 异步拉起后台任务（仅用于多只读并发或“1 写 + N 只读”并发，派发后立即接 `dsh_wait`） |
-| `dsh_wait` | 阻塞等待一个或多个后台任务完成或触发交互 |
+| `dsh_run` | 同步运行或续跑单个任务（`stdio` 模式仅限预计 ≤ 2 分钟极短任务；HTTP/SSE 模式可直接阻塞调用） |
+| `dsh_spawn` | 异步拉起后台任务（用于并发与 `stdio` 长任务；派发后挂 5–10 / 15–20 分钟宿主定时器等待唤醒，再查 `status`） |
+| `dsh_wait` | 阻塞等待后台任务完成或触发交互（**仅限预计 ≤ 2 分钟极短任务或 HTTP/SSE 模式**） |
 | `dsh_changes` | 零模型开销的旁路代码变更摘要与局部 diff 查询 |
 | `dsh_approve` | 响应权限审批挂起（`needs_approval`） |
 | `dsh_answer` | 响应子代理提问挂起（`needs_input`） |
@@ -34,6 +34,7 @@
 ## 3. 等待、旁路审查、交互与管理协议
 
 - **阻塞等待（`dsh_wait`）**：
+  - **超时约束**：`stdio` 模式下客户端单次调用通常约 3 分钟硬超时，仅预计 ≤ 2 分钟的极短任务或 HTTP/SSE 模式才允许直接使用 `dsh_wait`；编码/调研/测试等长任务应使用 `dsh_spawn` 并挂宿主定时器（常规 5–10 分钟 / 大型 15–20 分钟），醒来后调用 `dsh_manage(action="status")` 收取结果。
   - `task_ids` 为必填非空数组（未知或已过期 ID 会报错）；`timeout_sec` 范围 180–900 秒（默认 900）；
   - `wait_all` 默认 `false`（任一任务结束即返回），设为 `true` 时等待全部结束；两种模式下只要遇到审批或提问都会立即提前返回，超时仅中止本次等待而不会杀掉任务；
   - 客户端请求携带 `_meta.progressToken` 时，`dsh_run` 与 `dsh_wait` 每 25 秒推送一次 `notifications/progress` 轻量心跳；
@@ -48,7 +49,7 @@
   - 两者的 `wait` 参数默认 `true`（等待上限 900 秒）；若同时处理多个挂起任务，请设 `wait=false`，全部处理后再统一调用 `dsh_wait`。
 - **任务管理与冷却保护（`dsh_manage`）**：
   - 支持 `list`（查看活动任务的 `phase`、读写与重复读次数、改动文件数及 `usage`）、`status`（查询当前或已归档任务报告）、`cancel`（取消指定任务，不会回滚已写入文件）、`cancel_all`（取消全部活动任务）、`metrics`（查看 control/dispatch/wait 三类线程池活跃数、`max_queue_wait_ms` 及写锁状态）、`trace`（有界读取 `.jsonl` 高信号轨迹 `tail`/`outline`，工具参数优先保留 `description` 并为 `tool/call` 配对 `ok` 状态，不含思考链与结果体，不受冷却限制）；
-  - **防轮询冷却**：任务处于 `running` 状态时，连续调用 `list` 或对同一运行中任务连续调用 `status` 会触发 120 秒冷却并提示改用 `dsh_wait`；终态查询、`cancel`、`cancel_all` 和 `metrics` 永不受冷却限制；
+  - **防轮询冷却**：任务处于 `running` 状态时，连续调用 `list` 或对同一运行中任务连续调用 `status` 会触发 120 秒冷却（`stdio` 模式提示挂 5–15 分钟宿主定时器等待唤醒后查 `status` 或使用 `trace`，`http` 模式提示改用阻塞式 `dsh_wait`）；终态查询、`cancel`、`cancel_all`、`trace` 和 `metrics` 永不受冷却限制；
   - 客户端发送 `notifications/cancelled` 取消等待中的 `dsh_run` 时会一并取消关联任务；取消 `dsh_wait` 时只会中止等待。
 
 ## 4. 报告元数据与进程回收

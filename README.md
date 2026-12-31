@@ -128,9 +128,9 @@ python -u mcp_server.py --transport http --host 127.0.0.1 --port 0 --endpoint-fi
 
 | 工具 | 用途 |
 | --- | --- |
-| `dsh_run` | 同步运行或续跑单个任务，阻塞至完成、失败、交互挂起或超时（单任务首选） |
-| `dsh_spawn` | 异步后台拉起任务并立即返回 `task_id` / `session_id`（用于并发多只读或「1 写 + N 只读」） |
-| `dsh_wait` | 阻塞等待一个或多个后台任务（`wait_all=false` 等任一，`true` 等全部；遇审批/提问提前返回） |
+| `dsh_run` | 同步运行或续跑单个任务，阻塞至完成、失败、交互挂起或超时（`stdio` 模式仅限 ≤ 2 分钟极短任务；HTTP/SSE 模式可直接使用） |
+| `dsh_spawn` | 异步后台拉起任务并立即返回 `task_id` / `session_id`（用于并发与 `stdio` 长任务：常规 5–10 分钟 / 大型 15–20 分钟宿主定时器等待唤醒后查 `status`） |
+| `dsh_wait` | 阻塞等待一个或多个后台任务（`wait_all=false` 等任一，`true` 等全部；遇审批/提问提前返回；**仅限 ≤ 2 分钟极短任务或 HTTP/SSE 模式**） |
 | `dsh_models` | 无参数，查询启用的供应商、模型、默认值和各模型的推理等级 |
 | `dsh_changes` | 零模型开销的旁路代码验收：`detail="summary"` 返回文件与符号摘要，`detail="diff"` 按 `path`/`symbol` 提取局部补丁 |
 | `dsh_approve` | 响应 `status=needs_approval` 的权限审批挂起（`allow` / `reject` / `cancel`） |
